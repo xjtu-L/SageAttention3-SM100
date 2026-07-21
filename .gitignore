@@ -1,0 +1,32 @@
+# Compiled extensions
+*.so
+*.pyd
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Test cache
+.pytest_cache/
+.mypy_cache/
+
+# IDE
+.vscode/
+.idea/
+
+# Build artifacts
+csrc/build/
+*.o
+*.a
+
+# Data
+*.pkl
+*.mp4
+
+# Environment
+.env
