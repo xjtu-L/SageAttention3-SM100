@@ -233,10 +233,25 @@ __global__ void __launch_bounds__(Ktraits::kNWarps * cutlass::NumThreadsPerWarp,
             for (auto work_tile_info = scheduler.get_initial_work();
                  work_tile_info.is_valid(scheduler_params);
                  work_tile_info = scheduler.get_next_work(scheduler_params, work_tile_info)) {
-                barrier_o.wait();
-                collective_epilogue.tma_store(shared_storage, epilogue_params, work_tile_info, scheduler_params, threadIdx.x);
-                collective_epilogue.store_tail();
-                barrier_o.arrive();
+                // d=512: one TMA store per head_dim chunk (kNumPVChunks=4),
+                // handshake with the consumer's per-chunk mma_store inside
+                // mma() Phase B. d<=256: single store (kNumPVChunks==1).
+                if constexpr (Ktraits::kHeadDim == 512) {
+                    #pragma unroll 1
+                    for (int d_chunk = 0; d_chunk < Ktraits::kNumPVChunks; ++d_chunk) {
+                        barrier_o.wait();
+                        collective_epilogue.tma_store(shared_storage, epilogue_params,
+                                                      work_tile_info, scheduler_params,
+                                                      threadIdx.x, d_chunk);
+                        collective_epilogue.store_tail();
+                        barrier_o.arrive();
+                    }
+                } else {
+                    barrier_o.wait();
+                    collective_epilogue.tma_store(shared_storage, epilogue_params, work_tile_info, scheduler_params, threadIdx.x);
+                    collective_epilogue.store_tail();
+                    barrier_o.arrive();
+                }
             }
         }
     }
@@ -334,16 +349,51 @@ __global__ void __launch_bounds__(Ktraits::kNWarps * cutlass::NumThreadsPerWarp,
                                     tmem_base_ptr,
                                     softmax_fused,
                                     n_block_max, threadIdx.x, work_idx, m_block,
+                                    bidh, bidb, barrier_o,
                                     shared_storage);
 
             // Epilogue: load O from TMEM → finalize → SMEM.
             // Borrowed from: SM120 kernel_ws.h:194-196 (barrier_o handshake).
-            barrier_o.wait();
-            auto row_sum_src = [&softmax_fused](int) { return softmax_fused.row_sum(0); };
-            collective_epilogue.mma_store(shared_storage, tiled_mma_pv,
-                                          tmem_base_ptr + uint32_t(Ktraits::O_BASE),
-                                          row_sum_src, threadIdx.x);
-            barrier_o.arrive();
+            //
+            // d=512: the epilogue runs INSIDE mma()'s Phase B d_chunk loop
+            // (one mma_store per chunk, interleaved with PV via barrier_o), so
+            // it is NOT redone here. d<=256 runs the single epilogue here.
+            if constexpr (Ktraits::kHeadDim != 512) {
+                barrier_o.wait();
+                // Attention sink: fold a virtual sink key (score=attn_sink[bidh],
+                // V=0) into the softmax DENOMINATOR only. Each consumer thread
+                // owns exactly one M row (SM100 TMEM-load layout, see mainloop
+                // Step 7), and softmax_fused.row_sum(0)/row_max(0) are already the
+                // fully-reduced per-thread values — so adding the sink term once
+                // per thread here yields the same corrected denominator on every
+                // thread that shares the row, and the divide in the epilogue
+                // (mma_store) cancels the fp8_scalexfp4_scale factor uniformly.
+                //
+                // Domain: attn_sink is in scaled-score (natural-e) units, matching
+                // DeepSeek's sparse_attn. row_sum lives in exp2 units where each
+                // term = exp2(score*scale_log2 - max_scaled) and
+                // max_scaled = row_max*scale_log2 + fp8_scalexfp4_scale_log2, so a
+                // virtual key contributes exp2(attn_sink*log2(e) - max_scaled) —
+                // identical to a real key with raw score = attn_sink/scale, and the
+                // fp8_scalexfp4_scale factor cancels against O in the divide.
+                auto row_sum_src = [&softmax_fused, &mainloop_params, bidh](int) -> float {
+                    float rs = softmax_fused.row_sum(0);
+                    if (mainloop_params.has_sink) {
+                        constexpr float kLog2E = 1.4426950408889634f;
+                        float max_scaled = softmax_fused.row_max(0)
+                                         * mainloop_params.softmax_scale_log2
+                                         + softmax_fused.fp8_scalexfp4_scale_log2;
+                        float sink_term = exp2f(mainloop_params.ptr_attn_sink[bidh] * kLog2E
+                                                - max_scaled);
+                        rs += sink_term;
+                    }
+                    return rs;
+                };
+                collective_epilogue.mma_store(shared_storage, tiled_mma_pv,
+                                              tmem_base_ptr + uint32_t(Ktraits::O_BASE),
+                                              row_sum_src, threadIdx.x);
+                barrier_o.arrive();
+            }
             ++work_idx;
         }
 

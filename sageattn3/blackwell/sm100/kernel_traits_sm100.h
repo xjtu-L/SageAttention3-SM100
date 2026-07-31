@@ -74,7 +74,9 @@ template <
     typename SmemLayoutSFQ,
     typename SmemLayoutSFK,
     typename SmemLayoutSFV,
-    typename SmemLayoutSFP         // P's scale factors (ue4m3) for UTCCP to TMEM
+    typename SmemLayoutSFP,        // P's scale factors (ue4m3) for UTCCP to TMEM
+    int kMaxNTilesPV = 0,          // d=512 single-softmax P-buffer tile capacity (0 for d<=256)
+    int kBlockN_ = 128             // needed to size the optional topk mask buffer
 >
 struct SharedStorageQKVOwithSF_sm100 : cute::aligned_struct<128, _0> {
     // Native-NVFP4 packed route (builder MXF4_NVF4 branch): allocate SMEM at
@@ -97,6 +99,29 @@ struct SharedStorageQKVOwithSF_sm100 : cute::aligned_struct<128, _0> {
     // to TMEM before PV UMMA. Same layout as SFQ.
     cute::ArrayEngine<ElementSF, cute::cosize_v<SmemLayoutSFP>> smem_SFP;
     alignas(1024) cute::ArrayEngine<OutputType, cute::cosize_v<SmemLayoutO>> smem_o;
+
+    // P-buffer + SFP-buffer for d=512 single-softmax Phase A/B decoupling
+    // (kMaxNTilesPV > 0, i.e. kHeadDim==512). Phase A writes P (e2m1) and P's
+    // SF (ue4m3) for EVERY N-tile into these buffers; Phase B replays PV per
+    // head_dim-chunk reading them back, avoiding a 4× QK+softmax recompute.
+    // Packed cost: 8KB(P)+1KB(SFP) = 9KB per tile; kMaxNTilesPV=5 → 45KB.
+    // For d<=256 (kMaxNTilesPV==0) these are 1-element placeholders, never
+    // accessed — the d=128 SMEM footprint is unchanged.
+    static constexpr int kPBufElems  = (kMaxNTilesPV > 0)
+        ? kMaxNTilesPV * cute::cosize_v<SmemLayoutP> : 1;
+    static constexpr int kSFPBufElems = (kMaxNTilesPV > 0)
+        ? kMaxNTilesPV * cute::cosize_v<SmemLayoutSFP> : 1;
+    // alignas only when the buffer is real (d=512); d<=256 gets alignas(1) so
+    // the 1-element placeholder adds no padding and the d=128 footprint is
+    // byte-identical to the pre-d512 state.
+    alignas(kMaxNTilesPV > 0 ? 1024 : 1) cute::ArrayEngine<SmemAllocType, kPBufElems> smem_pbuf;
+    alignas(kMaxNTilesPV > 0 ? 1024 : 1) cute::ArrayEngine<ElementSF, kSFPBufElems> smem_sfpbuf;
+
+    // Optional per-query sparse gather mask: int8 bool [kMaxNTilesPV * kBlockN_]
+    // (1 = valid, 0 = ignore). Only allocated for d=512; d<=256 gets a 1-byte
+    // placeholder so the SMEM footprint stays byte-identical.
+    static constexpr int kTopkMaskElems = (kMaxNTilesPV > 0) ? (kMaxNTilesPV * kBlockN_) : 1;
+    alignas(kMaxNTilesPV > 0 ? 128 : 1) cute::ArrayEngine<uint8_t, kTopkMaskElems> smem_topk_mask;
 
     struct {
         alignas(16) typename cutlass::PipelineTmaUmmaAsync<1, Shape<_1,_1,_1>>::SharedStorage pipeline_q;
@@ -144,6 +169,23 @@ struct Flash_fwd_kernel_traits_sm100 {
     static constexpr bool BlockMean = BlockMean_;
     static constexpr bool SmoothQ = true;
     static_assert(kHeadDim % 32 == 0);
+    // kPVChunkN: per-atom N of the PV MMA = the head_dim chunk size the PV/O
+    // accumulator covers in one pass. Two independent walls force PV to chunk
+    // when kHeadDim=512: (1) the SM100_MMA_MXF4_SS atom caps N at 256
+    // (mma_sm100_umma.hpp:1625 static_assert); (2) the TMEM O accumulator
+    // (kSizeO cols) must coexist with S+SF in the 512-col TMEM budget. Both
+    // resolve to the same fix: PV does kHeadDim/kPVChunkN chunked passes.
+    // For kHeadDim<=256 (incl. the d=128 path) kPVChunkN == kHeadDim, so every
+    // PV-related definition below is byte-identical to the pre-d512 state —
+    // the d=128 regression baseline is preserved exactly.
+    static constexpr int kPVChunkN = (kHeadDim == 512) ? 128 : kHeadDim;
+    static constexpr int kNumPVChunks = kHeadDim / kPVChunkN;  // 1 for d<=256, 4 for d=512
+    // kMaxNTiles: P-buffer capacity (max N-tiles buffered for Phase B PV
+    // replay). Only used when kNumPVChunks>1 (d=512). Sized for Phase 0 dense
+    // (seqlen_k<=640 -> ceil(640/128)=5 tiles) + Phase 1 gather (topk=512 ->
+    // 4 tiles). Kernel must guard n_block_count <= kMaxNTiles (runtime assert
+    // + compute-sanitizer) else P-buffer OOB. d<=256 passes 0 (no buffer).
+    static constexpr int kMaxNTiles = (kHeadDim == 512) ? 5 : 0;
     // REVIEW(sm100): the SM100 MXF4 atom fixes M=128 per instruction, so
     // kBlockM must be 128 (the SM120 path also happened to use 128).
     static_assert(kBlockM == 128, "SM100 NVFP4 atom requires kBlockM == 128");
@@ -211,7 +253,7 @@ struct Flash_fwd_kernel_traits_sm100 {
         cute::UMMA::Major::K, cute::UMMA::Major::K>;
     using MmaAtomPV = SM100_MMA_MXF4_SS<
         ElementQMma, ElementKMma, ElementAccum, ElementSF,
-        kBlockM, kHeadDim, SFVectorSize,
+        kBlockM, kPVChunkN, SFVectorSize,
         cute::UMMA::Major::K, cute::UMMA::Major::K>;
 
     using TiledMmaQK = decltype(cute::make_tiled_mma(cute::MMA_Atom<MmaAtomQK>{}));
@@ -232,7 +274,7 @@ struct Flash_fwd_kernel_traits_sm100 {
     //   TileShape_SF = (M, CTA_N_SF * size<2>(ThrLayoutVMNK), K);
     // For 1-CTA cluster, size<2>(ThrLayoutVMNK) = 1.
     static constexpr int CTA_N_SF_QK = cutlass::ceil_div(kBlockN, 128) * 128;
-    static constexpr int CTA_N_SF_PV = cutlass::ceil_div(kHeadDim, 128) * 128;
+    static constexpr int CTA_N_SF_PV = cutlass::ceil_div(kPVChunkN, 128) * 128;
     using TileShape_SF_QK = Shape<Int<kBlockM>, Int<CTA_N_SF_QK>, Int<kHeadDim>>;
     using TileShape_SF_PV = Shape<Int<kBlockM>, Int<CTA_N_SF_PV>, Int<kBlockN>>;
 
@@ -300,9 +342,12 @@ struct Flash_fwd_kernel_traits_sm100 {
     // K: B-operand of QK MMA. K-major, innermost K = kHeadDim.
     using SmemLayoutAtomK = decltype(cutlass::gemm::collective::detail::sm100_smem_selector<
         cute::UMMA::Major::K, SmemAllocType, Int<kBlockN>, Int<kHeadDim>>());
-    // V is stored transposed ((N=kHeadDim, K=kBlockN)); innermost K = kBlockN.
+    // V is stored transposed ((N=kPVChunkN, K=kBlockN)); innermost K = kBlockN.
+    // N=kPVChunkN (==kHeadDim for d<=256): the PV B-operand tile width matches
+    // the chunked PV accumulator (kSizeO=kPVChunkN). For d=512 this loads V in
+    // 128-wide head_dim slices, one per PV chunk.
     using SmemLayoutAtomV = decltype(cutlass::gemm::collective::detail::sm100_smem_selector<
-        cute::UMMA::Major::K, SmemAllocType, Int<kHeadDim>, Int<kBlockN>>());
+        cute::UMMA::Major::K, SmemAllocType, Int<kPVChunkN>, Int<kBlockN>>());
 
     // partition_shape_A/B → ((MMA_TILE_M, MMA_TILE_K), MMA_M, MMA_K).
     // Borrowed from: sm100_blockscaled_mma_warpspecialized.hpp:129-133.
@@ -314,7 +359,7 @@ struct Flash_fwd_kernel_traits_sm100 {
     using MmaShapeA_MK_PV = decltype(cute::partition_shape_A(TiledMmaPV{},
         make_shape(Int<kBlockM>{}, Int<kBlockN>{})));
     using MmaShapeB_NK_PV = decltype(cute::partition_shape_B(TiledMmaPV{},
-        make_shape(Int<kHeadDim>{}, Int<kBlockN>{})));
+        make_shape(Int<kPVChunkN>{}, Int<kBlockN>{})));
 
     // Q: A-operand of QK MMA, loaded once per m_block (no PIPE staging).
     // Borrowed from: sm100_blockscaled_mma_warpspecialized.hpp:220-223.
@@ -365,13 +410,15 @@ struct Flash_fwd_kernel_traits_sm100 {
     // the SM100 UMMA atom — it fails the "Expected an MMA-SF partitioned
     // tensor" static_assert in mma_traits_sm100_frag.hpp.
     //
-    // NOTE(sm100): The gmem SF layout from the quantization kernel
-    // (fp4_quantization_4d.cu) currently uses flash::BlockScaledConfig
-    // (Blk_MN=64). Switching to Sm1xxBlockScaledConfig here means the TMA
-    // load expects Blk_MN=128 gmem layout. This is a KNOWN RUNTIME
-    // incompatibility — the quantization kernel must be updated to produce
-    // the Sm1xxBlockScaledConfig gmem layout for functional correctness.
-    // Compilation succeeds because Sm1xxBlockScaledConfig is self-consistent.
+    // NOTE(sm100): The gmem SF layout produced by the quantization kernel
+    // (fp4_quantization_4d.cu::scaled_fp4_quant*) is the SM120
+    // flash::BlockScaledConfig arrangement (Blk_MN=64, 4D). The SM100 UMMA
+    // atom + TMA load here expect the Sm1xxBlockScaledConfig arrangement
+    // (Blk_MN=128, 3D). The mismatch is reconciled at runtime by
+    // repack_sf_alloc() in fp4_quantization_4d.cu (exposed as repack_sf via
+    // api.py), which repacks the SM120 Blk_MN=64 SF tensor into the SM100
+    // Blk_MN=128 3D layout before the kernel launch. Compilation succeeds
+    // because Sm1xxBlockScaledConfig is self-consistent.
     //
     // SFQ: SFA for QK MMA (Q's SF, A operand). TileShape = (M,N,K) = (kBlockM, kBlockN, kHeadDim).
     // SFK: SFB for QK MMA (K's SF, B operand).
@@ -403,10 +450,10 @@ struct Flash_fwd_kernel_traits_sm100 {
     using SmemLayoutAtomSFQ = decltype(Sm1xxBlkScaledConfig::deduce_smem_layoutSFA(TiledMmaQK{}, TileShape_MNK{}));
     using SmemLayoutAtomSFK = decltype(Sm1xxBlkScaledConfig::deduce_smem_layoutSFB(TiledMmaQK{}, TileShape_MNK{}));
 
-    // PV MMA tile shape: (M=kBlockM, N=kHeadDim, K=kBlockN)
+    // PV MMA tile shape: (M=kBlockM, N=kPVChunkN, K=kBlockN)
     // P is the A operand: (M, K) = (kBlockM, kBlockN)
-    // V is the B operand: (N, K) = (kHeadDim, kBlockN)
-    using TileShape_MNK_PV = Shape<Int<kBlockM>, Int<kHeadDim>, Int<kBlockN>>;
+    // V is the B operand: (N, K) = (kPVChunkN, kBlockN)
+    using TileShape_MNK_PV = Shape<Int<kBlockM>, Int<kPVChunkN>, Int<kBlockN>>;
     using SmemLayoutAtomSFP = decltype(Sm1xxBlkScaledConfig::deduce_smem_layoutSFA(TiledMmaPV{}, TileShape_MNK_PV{}));
     using SmemLayoutAtomSFV = decltype(Sm1xxBlkScaledConfig::deduce_smem_layoutSFB(TiledMmaPV{}, TileShape_MNK_PV{}));
     // SFVt: same as SFV but with stages dimension appended (for TMA load staging).
@@ -436,13 +483,17 @@ struct Flash_fwd_kernel_traits_sm100 {
     using SmemLayoutSFP = decltype(make_layout(shape(SmemLayoutAtomSFP{}), stride(SmemLayoutAtomSFP{})));
 
     // ------------------------------------------------------------------
-    // Output SMEM layout: O is (kBlockM, kHeadDim) of ElementOut, then
-    // TMA-stored to gmem. Reuse the SM90 ss_smem_selector.
+    // Output SMEM layout: O is (kBlockM, kPVChunkN) of ElementOut, then
+    // TMA-stored to gmem. For d=512 the epilogue stores one kPVChunkN-wide
+    // chunk at a time (kNumPVChunks passes); O SMEM holds a single chunk.
+    // For d<=256 kPVChunkN==kHeadDim so this is the original (kBlockM,kHeadDim).
+    // Reuse the SM90 ss_smem_selector.
     // ------------------------------------------------------------------
     using SmemLayoutAtomO = decltype(cutlass::gemm::collective::detail::ss_smem_selector<
         GMMA::Major::K, ElementOut,
-        decltype(cute::get<0>(TileShape_MNK{})), decltype(cute::get<2>(TileShape_MNK{}))>());
-    using SmemLayoutO = decltype(tile_to_shape(SmemLayoutAtomO{}, select<0, 2>(TileShape_MNK{}), Step<_1, _2>{}));
+        Int<kBlockM>, Int<kPVChunkN>>());
+    using SmemLayoutO = decltype(tile_to_shape(SmemLayoutAtomO{},
+        make_shape(Int<kBlockM>{}, Int<kPVChunkN>{}), Step<_1, _2>{}));
 
     // ------------------------------------------------------------------
     // P SMEM layout: P is the softmax output quantized to e2m1 (FP4),
@@ -455,7 +506,8 @@ struct Flash_fwd_kernel_traits_sm100 {
 
     using SharedStorage = SharedStorageQKVOwithSF_sm100<kStages, EpiStages, Element, ElementSF, ElementOut,
         SmemLayoutQ, SmemLayoutK, SmemLayoutV, SmemLayoutDS,
-        SmemLayoutO, SmemLayoutP, SmemLayoutSFQ, SmemLayoutSFK, SmemLayoutSFVt, SmemLayoutSFP>;
+        SmemLayoutO, SmemLayoutP, SmemLayoutSFQ, SmemLayoutSFK, SmemLayoutSFVt, SmemLayoutSFP,
+        kMaxNTiles, kBlockN>;
 
     // ------------------------------------------------------------------
     // Pipelines. PipelineTmaUmmaAsync exposes the same SharedStorage /
@@ -506,17 +558,20 @@ struct Flash_fwd_kernel_traits_sm100 {
     // Borrowed from: example 77 TmemAllocation enum pattern.
     //
     // Layout (single consumer WG, no ping-pong):
-    //   S  (QK acc, float 128×kBlockN)    : [0,            kBlockN)
-    //   O  (PV acc, float 128×kHeadDim)   : [kBlockN,      kBlockN + kHeadDim)
+    //   S  (QK acc, float 128×kBlockN)       : [0,            kBlockN)
+    //   O  (PV acc, float 128×kPVChunkN)     : [kBlockN,      kBlockN + kPVChunkN)
     //   SF region (for UTCCP destinations): after O, offsets computed at
     //   runtime via find_tmem_tensor_col_offset (borrowed from blockscaled
     //   GEMM set_tmem_offsets). SF offsets are NOT static because they depend
     //   on the TMEM SF fragment layout (FrgTypeSFA/SFB).
+    // For d=512: O is a single 128-col chunk (kPVChunkN=128); the kNumPVChunks
+    // PV passes reuse the same O TMEM region (chunk store + re-zero per chunk).
+    // TMEM budget (Phase -1 probe, tmem_probe.cu): S(128)+O(128)+SF(80)=336/512.
     enum TmemAlloc : uint32_t {
-        kSizeS = kBlockN,      // S accumulator: (128, kBlockN) float
-        kSizeO = kHeadDim,     // O accumulator: (128, kHeadDim) float
-        S_BASE = 0,            // S starts at column 0
-        O_BASE = kSizeS,       // O starts right after S
+        kSizeS = kBlockN,        // S accumulator: (128, kBlockN) float
+        kSizeO = kPVChunkN,      // O accumulator: (128, kPVChunkN) float (chunk for d=512)
+        S_BASE = 0,              // S starts at column 0
+        O_BASE = kSizeS,         // O starts right after S
         // SF_BASE: SFA_QK / SFB_QK / SFA_PV / SFB_PV are laid out
         // sequentially starting here, with each one's size determined at
         // runtime by find_tmem_tensor_col_offset of the previous tensor.

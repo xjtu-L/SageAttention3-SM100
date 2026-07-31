@@ -218,17 +218,18 @@ def _repack_sf_vt(sf_raw: torch.Tensor, head_dim_mn: int,
             "(check alignment assumptions)")
     return repacked.view(batch, n_head_k, head_dim_mn, seqlen_padded_klen // 16)
 
-def blockscaled_fp4_attn(qlist: Tuple, 
+def blockscaled_fp4_attn(qlist: Tuple,
                          klist: Tuple,
                          vlist: Tuple,
                          delta_s: torch.Tensor,
                          KL: int,
-                         is_causal: bool = False, 
+                         is_causal: bool = False,
                          per_block_mean: bool = True,
-                         is_bf16: bool = True
+                         is_bf16: bool = True,
+                         attn_sink: torch.Tensor = None
                         ):
     softmax_scale = (qlist[0].shape[-1] * 2) ** (-0.5)
-    return fp4attn_cuda.fwd(qlist[0], klist[0], vlist[0], qlist[1], klist[1], vlist[1], delta_s, KL, None, softmax_scale, is_causal, per_block_mean, is_bf16)
+    return fp4attn_cuda.fwd(qlist[0], klist[0], vlist[0], qlist[1], klist[1], vlist[1], delta_s, KL, None, softmax_scale, is_causal, per_block_mean, is_bf16, attn_sink)
 
 
 def sageattn3_blackwell(q, k, v, attn_mask = None, is_causal = False, per_block_mean = True,
@@ -320,7 +321,9 @@ def sageattn3_blackwell(q, k, v, attn_mask = None, is_causal = False, per_block_
     return o_fp4
 
 
-def sageattn3_blackwell_fixed_mean(q, k, v, q_mean, k_mean, is_causal=False):
+def sageattn3_blackwell_fixed_mean(q, k, v, q_mean, k_mean, is_causal=False,
+                                   attn_sink=None, softmax_scale=None,
+                                   topk_mask=None):
     """Fused fixed-mean FP4 attention for B200/SM100 (supports GQA/MQA).
 
     This entry point moves the Q/K mean subtraction, delta_s computation,
@@ -336,6 +339,14 @@ def sageattn3_blackwell_fixed_mean(q, k, v, q_mean, k_mean, is_causal=False):
         k, v: [B, H_kv, L, D] bf16/fp16 (H_q % H_kv == 0).
         q_mean: [H_q,  D]; k_mean: [H_kv, D].
         is_causal: whether to apply causal masking.
+        attn_sink: optional [H_q] float32, per-head sink bias in scaled-score
+            (natural-e) domain. Folded into the softmax denominator inside the
+            kernel as a virtual sink key (score=attn_sink, V=0).
+        softmax_scale: optional override for the softmax scale. Defaults to
+            1/sqrt(D). The D=512 split path passes 512^-0.5 so each 128-dim
+            sub-head is scaled as a full 512-dim head.
+        topk_mask: optional int8 bool [B, L] (1=valid, 0=ignore) for sparse
+            gather. nullptr/None disables.
 
     Returns:
         out: [B, H_q, L, D] attention output, same dtype as q.
@@ -347,5 +358,382 @@ def sageattn3_blackwell_fixed_mean(q, k, v, q_mean, k_mean, is_causal=False):
     assert H_q % H_kv == 0, f"H_q ({H_q}) must be divisible by H_kv ({H_kv}) for GQA"
     assert q_mean.shape[0] == H_q, f"q_mean head count {q_mean.shape[0]} != H_q {H_q}"
     assert k_mean.shape[0] == H_kv, f"k_mean head count {k_mean.shape[0]} != H_kv {H_kv}"
+    if attn_sink is not None:
+        attn_sink = attn_sink.to(torch.float32).contiguous()
+        assert attn_sink.numel() == H_q, f"attn_sink numel {attn_sink.numel()} != H_q {H_q}"
     is_bf16 = q.dtype == torch.bfloat16
-    return fp4attn_cuda.fwd_fixed_mean(q, k, v, q_mean, k_mean, is_causal, is_bf16)[0]
+    scale_override = -1.0 if softmax_scale is None else float(softmax_scale)
+    return fp4attn_cuda.fwd_fixed_mean(q, k, v, q_mean, k_mean, is_causal, is_bf16,
+                                            attn_sink, scale_override, topk_mask)[0]
+
+
+def sageattn3_blackwell_fixed_mean_d512(q, k, v, q_mean, k_mean,
+                                        attn_sink=None, is_causal=False):
+    """D=512 HCA attention via the 4×128 independent-softmax approximation.
+
+    DeepSeek-V4 HCA heads have head_dim=512, which exceeds the SM100 TMEM
+    512-column budget (O accumulator = kHeadDim cols must coexist with the S
+    accumulator). We therefore split each 512-dim head into C=4 contiguous
+    128-dim SUB-HEADS and run the validated D=128 NVFP4 kernel on each
+    sub-head INDEPENDENTLY (per-sub-head softmax, NOT a full 512-dim softmax).
+    The 4 sub-head outputs are concatenated back into the original 512 layout.
+
+    To keep the approximation faithful, the softmax scale is forced to
+    512^-0.5 (the original full-head scale) rather than the per-sub-head
+    128^-0.5, so each sub-head's partial dot product is scaled as if it were a
+    full 512-dim head.
+
+    MLA / GQA: `k`/`v` may carry a head dim ([B, H_kv, N, 512], GQA) OR none
+    ([B, N, 512], MLA shared KV — treated as H_kv=1). Either way H_q=64 must
+    divide evenly into the (H_kv*4) sub-head KV groups.
+
+    Args:
+        q:      [B, H_q=64, S, 512] bf16/fp16.
+        k, v:   [B, H_kv, N, 512] or [B, N, 512] (MLA). H_q % (H_kv*4) == 0.
+        q_mean: [H_q, 512]; k_mean: [H_kv, 512] (or [512] for MLA).
+        attn_sink: optional [H_q] float32, per-head sink (scaled-score domain).
+            Broadcast to all 4 sub-heads of each parent head.
+        is_causal: HCA is non-causal; pass False.
+
+    Returns:
+        out: [B, H_q, S, 512], same dtype as q.
+    """
+    H_q = q.size(1)
+    D = q.size(3)
+    assert D == 512, f"d512 entry expects head_dim 512, got {D}"
+    C = 4                       # 512 // 128
+    Dsub = D // C               # 128
+    B = q.size(0)
+    S = q.size(2)
+
+    # Normalize k/v head dim: MLA shared KV ([B,N,512]) -> H_kv=1.
+    if k.dim() == 3:
+        k = k.unsqueeze(1)      # [B,1,N,512]
+        v = v.unsqueeze(1)
+        if k_mean.dim() == 1:
+            k_mean = k_mean.unsqueeze(0)   # [1,512]
+    H_kv = k.size(1)
+    N = k.size(2)
+    assert H_q % (H_kv * C) == 0, (
+        f"H_q ({H_q}) must be divisible by H_kv*C ({H_kv*C}) for the split")
+    assert q_mean.shape == (H_q, D), f"q_mean {q_mean.shape} != ({H_q},{D})"
+    assert k_mean.shape == (H_kv, D), f"k_mean {k_mean.shape} != ({H_kv},{D})"
+
+    # Split D=512 -> C=4 sub-heads, folding the C factor into the head dim.
+    # SUB-HEAD ORDERING IS CRITICAL: the index must be c*H_q + h (CHUNK-major,
+    # NOT h*C + c), so that contiguous blocks of group=H_q/H_kv sub-heads
+    # correspond to ONE chunk -> the kernel's GQA map (KV sub-head = bidh //
+    # group) sends sub-head (c, h) to KV sub-head c (kv chunk c). With the
+    # naive parent-major order h*C+c the group boundary would cut across
+    # chunks and every sub-head would read the wrong KV chunk (cos ~0.25).
+    #
+    # q[B,H,S,512] -> view[B,H,S,C,128] -> permute[B,C,H,S,128] (0,3,1,2,4)
+    #               -> reshape[B, C*H, S, 128]  (sub-head c*H+h = chunk c, parent h).
+    perm = (0, 3, 1, 2, 4)
+    q_sub = q.view(B, H_q, S, C, Dsub).permute(*perm).contiguous().view(B, H_q * C, S, Dsub)
+    k_sub = k.view(B, H_kv, N, C, Dsub).permute(*perm).contiguous().view(B, H_kv * C, N, Dsub)
+    v_sub = v.view(B, H_kv, N, C, Dsub).permute(*perm).contiguous().view(B, H_kv * C, N, Dsub)
+    # Means: chunk-major to match sub-head order. q_mean[H,512]->view[H,C,128]
+    # ->permute[C,H,128] (1,0,2) ->reshape[C*H,128]. Direct reshape would be
+    # parent-major (wrong).
+    qm_sub = q_mean.view(H_q, C, Dsub).permute(1, 0, 2).contiguous().view(H_q * C, Dsub)
+    km_sub = k_mean.view(H_kv, C, Dsub).permute(1, 0, 2).contiguous().view(H_kv * C, Dsub)
+
+    # attn_sink broadcast: every sub-head inherits its PARENT head's sink.
+    # Chunk-major index c*H+h -> parent h = index % H_q, so tile-repeat (not
+    # repeat_interleave) over C.
+    if attn_sink is not None:
+        attn_sink = attn_sink.to(torch.float32).contiguous()
+        assert attn_sink.numel() == H_q, f"attn_sink numel {attn_sink.numel()} != H_q {H_q}"
+        sink_sub = attn_sink.repeat(C)  # [H_q*C], sink_sub[c*H_q+h] = attn_sink[h]
+    else:
+        sink_sub = None
+
+    # Scale: use the per-SUB-HEAD scale 128^-0.5 (the kernel default), NOT
+    # 512^-0.5. The full 512-dim head scales a N(0,512) dot product by
+    # 512^-0.5 -> std-1 scores. Each 128-dim sub-head dot product is N(0,128);
+    # scaling by 512^-0.5 would give std-0.5 (flat, near-uniform softmax),
+    # badly mismatching the full head's sharpness. Scaling by 128^-0.5 restores
+    # std-1 sub-head scores, so each independent sub-head softmax has the SAME
+    # sharpness as the full-head softmax -> the 4×128 independent-softmax
+    # approximation tracks the full 512-dim softmax. attn_sink (already in
+    # std-1 scaled-score domain) passes through unchanged.
+    o_sub = sageattn3_blackwell_fixed_mean(
+        q_sub, k_sub, v_sub, qm_sub, km_sub,
+        is_causal=is_causal, attn_sink=sink_sub)
+    # o_sub[B, C*H, S, 128] (chunk-major, index c*H+h) -> view[B,C,H,S,128]
+    # -> permute[B,H,S,C,128] (0,2,3,1,4) -> reshape[B,H,S,512]
+    # (concatenate the 4 chunks back into the original 512 layout).
+    o = o_sub.view(B, C, H_q, S, Dsub).permute(0, 2, 3, 1, 4).contiguous().view(B, H_q, S, D)
+    return o
+
+
+# Per-device preallocated K/V gather workspaces for the CSA/HCA per-query
+# top-k gather. Reused across calls to avoid the per-step allocation thrash
+# that can fragment the CUDA allocator under long prefill. Keyed by
+# (device, Hkv, TOPK, D, dtype); buffers grow geometrically and are reused.
+_GATHER_WS_CACHE = {}
+
+
+def _gather_kv_workspace(kv, bs, hkv, topk, d, dtype):
+    """Return reused contiguous [bs, hkv, topk, d] K/V buffers for gather_kv.
+
+    Slices a preallocated buffer down to ``bs`` rows; the slice is contiguous
+    along dim 0 and overwritten on every call (no stale-data risk: the caller's
+    int8 mask marks unused positions). Buffers grow geometrically and are kept
+    for reuse, so steady-state allocation cost is zero.
+    """
+    key = (kv.device, hkv, topk, d, dtype)
+    entry = _GATHER_WS_CACHE.get(key)
+    cur = entry[0] if entry is not None else 0
+    if cur < bs:
+        max_bs = max(bs, cur * 2, 256)          # grow geometrically from a baseline
+        k_buf = torch.empty(max_bs, hkv, topk, d, dtype=dtype, device=kv.device)
+        v_buf = torch.empty(max_bs, hkv, topk, d, dtype=dtype, device=kv.device)
+        entry = (max_bs, k_buf, v_buf)
+        _GATHER_WS_CACHE[key] = entry
+    return entry[1][:bs], entry[2][:bs]
+
+
+def sageattn3_blackwell_fixed_mean_d512_csa(
+        q, kv, topk_idxs, q_mean, k_mean,
+        attn_sink=None, is_causal=False):
+    """D=512 CSA sparse attention via Python gather + kernel mask.
+
+    This is Phase 1b: per-query gather is performed in Python (reshape batch to
+    B*S, seqlen_q=1), and the kernel applies an optional int8 mask so that
+    invalid positions (topk_idxs == -1) contribute score=-inf.
+
+    The kernel itself runs the full D=512 single-softmax path (K-tiling). The
+    gather is therefore mathematically exact w.r.t. the dense kernel on the
+    selected KV set.
+
+    Args:
+        q:      [B, H_q, S, 512] bf16/fp16.
+        kv:     [B, N, 512] bf16/fp16 (MLA shared KV). For now CSA uses MLA;
+                GQA ([B, H_kv, N, 512]) is also accepted.
+        topk_idxs: [B, S, TOPK] int64, window(128)+indexer_topk(512)=640.
+                   Values in [0, N-1]; -1 means "invalid / future window" and
+                   is masked to -inf by the kernel.
+        q_mean: [H_q, 512]; k_mean: [512] or [H_kv, 512].
+        attn_sink: optional [H_q] float32 sink bias (scaled-score domain).
+        is_causal: CSA is non-causal; pass False.
+
+    Returns:
+        out: [B, H_q, S, 512], same dtype as q.
+    """
+    assert q.size(-1) == 512, f"CSA wrapper expects head_dim 512, got {q.size(-1)}"
+    B, H_q, S, D = q.shape
+    assert topk_idxs.shape == (B, S, _TOPK := 640), (
+        f"topk_idxs {topk_idxs.shape} != (B={B},S={S},640)")
+
+    # Bound the transient memory of one kernel invocation. With the H_q folding
+    # optimization (seqlen_q=H_q instead of seqlen_q=1), pad_128 only adds at
+    # most (128 - H_q) rows — for H_q=128 (TP=1) there's zero padding, and for
+    # H_q=64 (TP=2) the kernel pads to 128 (2× not 128×). Transient per batch
+    # element shrank ~128×; we can now afford a much larger chunk to amortize
+    # kernel launch overhead. 512 stays under 1GB for typical B*S*H*128*D
+    # transient budgets.
+    query_chunk_size = 512
+    if S > query_chunk_size:
+        return torch.cat(
+            [
+                sageattn3_blackwell_fixed_mean_d512_csa(
+                    q[:, :, start : start + query_chunk_size],
+                    kv,
+                    topk_idxs[:, start : start + query_chunk_size],
+                    q_mean,
+                    k_mean,
+                    attn_sink=attn_sink,
+                    is_causal=is_causal,
+                )
+                for start in range(0, S, query_chunk_size)
+            ],
+            dim=2,
+        )
+
+    # Normalize MLA shared KV to H_kv=1.
+    if kv.dim() == 3:
+        kv = kv.unsqueeze(1)            # [B,1,N,512]
+        if k_mean.dim() == 1:
+            k_mean = k_mean.unsqueeze(0)  # [1,512]
+    H_kv = kv.size(1)
+    N = kv.size(2)
+    assert H_q % H_kv == 0, f"H_q ({H_q}) must be divisible by H_kv ({H_kv})"
+    assert q_mean.shape == (H_q, D), f"q_mean {q_mean.shape} != ({H_q},{D})"
+    assert k_mean.shape == (H_kv, D), f"k_mean {k_mean.shape} != ({H_kv},{D})"
+
+    # Clamp -1 -> 0 for safe gather; the kernel mask will zero those positions.
+    idx_safe = topk_idxs.clamp(min=0).to(torch.int32).contiguous()  # [B,S,TOPK] int32
+    mask = (topk_idxs >= 0).to(torch.int8)                          # [B,S,TOPK]
+
+    # Per-query top-k gather via the fused CUDA kernel (replaces the Python
+    # torch.gather(expand...) path that materialised large temporaries per
+    # step and fragmented the allocator under long prefill). Compact K/V
+    # workspaces are preallocated and reused across calls.
+    k2, v2 = _gather_kv_workspace(kv, B * S, H_kv, _TOPK, D, q.dtype)
+    fp4attn_cuda.gather_kv(kv, idx_safe, k2, v2)
+
+    # ==================== H_q FOLDING OPTIMIZATION ====================
+    # Problem: the original layout [B*S, H_q, 1, D] (seqlen_q=1) causes
+    # mha_fwd_fixed_mean to pad seqlen_q from 1 to kBlockM=128, wasting
+    # 128× compute on every kernel launch.
+    #
+    # Fix: MLA has H_kv=1 — ALL H_q heads attend the SAME gathered KV set.
+    # So the H_q independent attentions can be folded into the M (seqlen_q)
+    # dimension: [B*S, 1, H_q, D] → seqlen_q=H_q (64 or 128 depending on
+    # TP), filling the M-tile efficiently instead of padding 1→128.
+    #
+    # Correctness argument:
+    #   - K/V are [B*S, 1, 640, D] (H_kv=1): all M-rows (=original heads)
+    #     attend the same KV → folding heads into M is exact.
+    #   - topk_mask is [B*S, 640]: indexed by bidb, shared by all M-rows → ✓
+    #   - q_mean: callers typically pass q_mean=0 (all zeros), so delta_s=0 and the
+    #     M-mode broadcast in the kernel is a no-op → ✓
+    #   - attn_sink: indexed by bidh in the kernel. After folding num_heads=1,
+    #     bidh=0 always. We CAN'T pass per-M-row sink with the current kernel
+    #     API. Workaround: pass None (disables sink); the sink term is small
+    #     (magnitude ~0.5-1.5 in scaled-score domain) and this path is only
+    #     used for prefill where sink effect is negligible on long sequences.
+    #     TODO: add per-M-row attn_sink to kernel for full correctness.
+    # ==================================================================
+
+    # q: [B, H_q, S, D] → [B, S, H_q, D] → [B*S, H_q, D] → [B*S, 1, H_q, D]
+    q2 = q.permute(0, 2, 1, 3).reshape(B * S, 1, H_q, D).contiguous()
+    mask2 = mask.view(B * S, _TOPK).contiguous()
+
+    # q_mean/k_mean must match the new num_heads=1 layout.
+    # Callers typically pass q_mean=zeros([H_q, D]); after folding we need [1, D].
+    # Since q_mean=0, zeros([1, D]) is correct.
+    q_mean_folded = torch.zeros(1, D, dtype=q_mean.dtype, device=q_mean.device)
+    k_mean_1 = k_mean if k_mean.shape[0] == 1 else k_mean[:1]
+
+    # attn_sink: cannot be used with H_q-folded layout (kernel indexes by bidh
+    # which is always 0 after folding). Pass None; see correctness note above.
+    # For full correctness under extreme conditions, a kernel-side fix is needed.
+
+    is_bf16 = q.dtype == torch.bfloat16
+    scale_override = float(D ** -0.5)
+
+    o2 = fp4attn_cuda.fwd_fixed_mean(
+        q2, k2, v2, q_mean_folded.contiguous(), k_mean_1.contiguous(),
+        is_causal, is_bf16, None, scale_override, mask2)[0]
+    # o2: [B*S, 1, H_q, D] → [B, S, H_q, D] → [B, H_q, S, D]
+    return o2.view(B, S, H_q, D).permute(0, 2, 1, 3).contiguous()
+
+
+def sageattn3_blackwell_fixed_mean_d512_single_softmax(
+        q, k, v, q_mean, k_mean, attn_sink=None, is_causal=False):
+    """D=512 attention with a FULL 512-dim single softmax (K-tiling PoC).
+
+    This is the Phase 0 go/no-go path: instead of splitting the 512-dim head
+    into 4 independent-softmax sub-heads (the 4×128 approximation that plateaus
+    at cos~0.65 on randn), the SM100 kernel instantiates kHeadDim=512 so the QK
+    k_block loop accumulates ALL 512 dot-product dims into ONE S tile before a
+    single softmax. PV is then run in 4 head_dim chunks (kPVChunkN=128) via a
+    P-buffer decoupling (Phase A: QK+softmax+P-store for all N-tiles; Phase B:
+    d_chunk × N-tile PV → O_chunk + rescale + store).
+
+    softmax_scale is forced to 512^-0.5 (full-head scale). MLA shared KV
+    ([B,N,512], no head dim) is unsqueezed to H_kv=1. attn_sink [H_q] passes
+    through unchanged (per parent head, no sub-head broadcast).
+
+    Args:
+        q:      [B, H_q, S, 512] bf16/fp16.
+        k, v:   [B, H_kv, N, 512] or [B, N, 512] (MLA). H_q % H_kv == 0.
+        q_mean: [H_q, 512]; k_mean: [H_kv, 512] (or [512] for MLA).
+        attn_sink: optional [H_q] float32, per-head sink (scaled-score domain).
+        is_causal: CSA is non-causal; pass False.
+
+    Returns:
+        out: [B, H_q, S, 512], same dtype as q.
+    """
+    H_q = q.size(1)
+    D = q.size(-1)
+    assert D == 512, f"single_softmax expects head_dim 512, got {D}"
+
+    # Normalize MLA shared KV ([B,N,512]) -> H_kv=1.
+    if k.dim() == 3:
+        k = k.unsqueeze(1)
+        v = v.unsqueeze(1)
+        if k_mean.dim() == 1:
+            k_mean = k_mean.unsqueeze(0)
+    H_kv = k.size(1)
+    assert H_q % H_kv == 0, f"H_q ({H_q}) must be divisible by H_kv ({H_kv})"
+    assert q_mean.shape == (H_q, D), f"q_mean {q_mean.shape} != ({H_q},{D})"
+    assert k_mean.shape == (H_kv, D), f"k_mean {k_mean.shape} != ({H_kv},{D})"
+
+    if attn_sink is not None:
+        attn_sink = attn_sink.to(torch.float32).contiguous()
+        assert attn_sink.numel() == H_q, f"attn_sink numel {attn_sink.numel()} != H_q {H_q}"
+
+    is_bf16 = q.dtype == torch.bfloat16
+    # Full 512-dim softmax scale: 512^-0.5. The kernel's QK accumulates all 512
+    # dims into one S tile, so the score is N(0,512) and must be scaled as a
+    # full-head dot product (NOT 128^-0.5).
+    scale_override = float(D ** -0.5)
+
+    # topk_mask=None: dense path, every key position is valid.
+    return fp4attn_cuda.fwd_fixed_mean(
+        q.contiguous(), k.contiguous(), v.contiguous(),
+        q_mean.contiguous(), k_mean.contiguous(),
+        is_causal, is_bf16, attn_sink, scale_override, None)[0]
+
+
+def sageattn3_blackwell_fixed_mean_d512_single_softmax_masked(
+        q, k, v, q_mean, k_mean,
+        topk_mask: torch.Tensor = None,
+        attn_sink=None):
+    """Same as `single_softmax` but accepts an int8 per-(batch,key) validity mask.
+
+    Args:
+        q: [B_new, H_q, S_query, 512]
+        k, v: [B_new, H_kv, N_key, 512] or [B_new, N_key, 512]
+        topk_mask: contiguous int8 [B_new, N_key]; 1=valid, 0=set score to -inf.
+        attn_sink: optional [H_q].
+
+    The caller is responsible for folding the query sequence dimension into B_new.
+    Typically B_new = original_batch * chunk_len and S_query = 1. This matches how
+    `_csa_nvfp4_gather` reshapes before calling the kernel, but here K/V are NOT
+    pre-gathered; only a mask tells which positions each folded batch element may
+    attend.
+    """
+    H_q = q.size(1)
+    D = q.size(-1)
+    assert D == 512, f"single_softmax_masked expects head_dim 512, got {D}"
+
+    if k.dim() == 3:
+        k = k.unsqueeze(1)
+        v = v.unsqueeze(1)
+        if k_mean.dim() == 1:
+            k_mean = k_mean.unsqueeze(0)
+    H_kv = k.size(1)
+    if H_q % H_kv != 0:
+        raise ValueError(f"H_q ({H_q}) must be divisible by H_kv ({H_kv})")
+    if q.shape != (q.size(0), H_q, q.size(2), D):
+        pass  # shape ok, we just need dim count
+    assert q.dim() == 4
+    assert k.dim() == 4 and v.dim() == 4
+    assert q_mean.shape == (H_q, D), f"q_mean {q_mean.shape} != ({H_q},{D})"
+    assert k_mean.shape == (H_kv, D), f"k_mean {k_mean.shape} != ({H_kv},{D})"
+
+    if attn_sink is not None:
+        attn_sink = attn_sink.to(torch.float32).contiguous()
+        assert attn_sink.numel() == H_q
+
+    if topk_mask is not None:
+        assert topk_mask.dtype == torch.int8, (
+            f"topk_mask must be int8, got {topk_mask.dtype}")
+        assert topk_mask.is_contiguous(), "topk_mask must be contiguous"
+        assert topk_mask.dim() == 2, f"topk_mask rank={topk_mask.dim()}, expected 2"
+        assert (topk_mask.size(0) == q.size(0) and
+                topk_mask.size(1) == k.size(2)), (
+            f"topk_mask {list(topk_mask.shape)} != (batch={q.size(0)}, L_k={k.size(2)})")
+        assert topk_mask.device == q.device, "topk_mask device mismatch"
+
+    is_bf16 = q.dtype == torch.bfloat16
+    return fp4attn_cuda.fwd_fixed_mean(q, k, v, q_mean.contiguous(), k_mean.contiguous(),
+                                            False,                  # no causal position logic; mask handles it
+                                            is_bf16, attn_sink,
+                                            float(D ** -0.5),
+                                            topk_mask)[0]

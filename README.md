@@ -64,6 +64,28 @@ std and narrow cases assert `cos >= 0.95`. The wide case is reported but not har
 - No performance tuning has been done (tile sizes, occupancy, pipeline stages remain as-is).
 - Wide-input cos ~0.93 is limited by e2m1 quantization noise, not a correctness bug.
 
+### D=512 / MLA HCA / CSA paths (extended)
+
+On top of the validated `D ∈ {64, 128, 256}` path, this branch adds a **`D=512` single-softmax** path for MLA-style attention with `head_dim=512` (e.g. DeepSeek-V4 HCA heads). Because `D=512` exceeds the SM100 512-column TMEM budget for a single O accumulator, the QK score is accumulated across the 8 `K=64` blocks of the head into **one** softmax, and PV is replayed in 4 `N=128` head-dim chunks against a per-N-tile P-buffer. New entry points in `sageattn3/api.py`:
+
+| Function | Use case |
+|---|---|
+| `sageattn3_blackwell_fixed_mean_d512` | `D=512` dense attention (4×128 independent-sub-head fallback). |
+| `sageattn3_blackwell_fixed_mean_d512_single_softmax` | `D=512` dense, full single-softmax across the head (decode / dense prefill). |
+| `sageattn3_blackwell_fixed_mean_d512_single_softmax_masked` | `D=512` dense prefill with a per-query int8 validity mask `[B, seqlen_k]` (1 = valid). |
+| `sageattn3_blackwell_fixed_mean_d512_csa` | `D=512` per-query top-k gather attention (CSA-style sparse MLA). |
+
+All four take the same `q_mean` / `k_mean` fixed-mean calibration as the base B200 path. `k_mean` is subtracted from K before NVFP4 quantization (softmax is shift-invariant along the score row, so no correction is needed); `q_mean` is typically zeros.
+
+**Fused `gather_kv`.** `sageattn3_blackwell_fixed_mean_d512_csa` gathers the per-query top-k KV set via a fused CUDA kernel (`sageattn3/blackwell/gather_kv.cuh`, exposed as `fp4attn_cuda.gather_kv`) into preallocated, reused workspaces, instead of materialising Python `torch.gather(expand...)` temporaries per step. MLA shared KV (`H_kv=1`) means `V == K`, so both outputs are filled from one read. `-1` indices are clamped to 0 and their softmax scores are zeroed by the int8 mask downstream.
+
+**Known limitations of the D=512 path.**
+
+- `seqlen_k ≤ 640` hard cap (P-buffer capacity `kMaxNTiles=5 × 128`). Longer key sequences must be chunked/fallback by the caller.
+- `kBlockM = 128` is fixed by the SM100 MXF4 UMMA atom.
+- The SF byte-interleaving and L-linearization used for the P-buffer scale factors are functional but not yet validated at the hardware level (documented inline as `TODO(sm100-hw)` / `TODO(sm100)`).
+- `sageattn3_blackwell_fixed_mean_d512_csa` defaults to a top-k width of 640 (`_TOPK`); pass inputs shaped accordingly.
+
 ### API Reference for B200
 
 ```python

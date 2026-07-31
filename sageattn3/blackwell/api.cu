@@ -26,6 +26,7 @@
 #include "launch.h"
 #include "static_switch.h"
 #include "quantization/fp4_quantization_4d.cuh"
+#include "gather_kv.cuh"
 
 #define CHECK_DEVICE(x) TORCH_CHECK(x.is_cuda(), #x " must be on CUDA")
 #define CHECK_SHAPE(x, ...) TORCH_CHECK(x.sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
@@ -203,6 +204,8 @@ void run_mha_fwd_dispatch_dtype(Flash_fwd_params &params, cudaStream_t stream) {
             run_mha_fwd_sm100<QuantType, 64, OType>(params, stream);
         } else if (params.d == 128) {
             run_mha_fwd_sm100<QuantType, 128, OType>(params, stream);
+        } else if (params.d == 512) {
+            run_mha_fwd_sm100<QuantType, 512, OType>(params, stream);
         }
     }
 #if SAGE_SM_TARGET != 100
@@ -234,9 +237,11 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
         int unpadded_k,
         c10::optional<at::Tensor> &out_,             // batch_size x seqlen_q x num_heads x head_size
         const float softmax_scale,
-        bool is_causal, 
+        bool is_causal,
         bool per_block_mean,
-        bool is_bf16
+        bool is_bf16,
+        c10::optional<at::Tensor> attn_sink_ = c10::nullopt,
+        c10::optional<at::Tensor> topk_mask_ = c10::nullopt
     ) {
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
@@ -277,10 +282,10 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
     const int num_heads_k = k.size(1);
     
     TORCH_CHECK(batch_size > 0, "batch size must be postive");
-    TORCH_CHECK(unpacked_head_size <= 256, "FlashAttention forward only supports head dimension at most 256");
+    TORCH_CHECK(unpacked_head_size <= 512, "FlashAttention forward only supports head dimension at most 512");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
 
-    TORCH_CHECK(unpacked_head_size == 64 || unpacked_head_size == 128 || unpacked_head_size == 256, "Only support head size 64, 128, and 256 for now");
+    TORCH_CHECK(unpacked_head_size == 64 || unpacked_head_size == 128 || unpacked_head_size == 256 || unpacked_head_size == 512, "Only support head size 64, 128, 256, and 512 for now");
 
     CHECK_SHAPE(q, batch_size, num_heads, seqlen_q, head_size_og);
     CHECK_SHAPE(k, batch_size, num_heads_k, seqlen_k, head_size_og);
@@ -330,6 +335,39 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x (head_size
                      per_block_mean,
                      is_bf16
                     );
+    // Attention sink: per-Q-head float bias [H_q] (scaled-score domain). When
+    // present, the kernel folds a virtual sink key (score=attn_sink, V=0) into
+    // the softmax denominator (see kernel_sm100.h). Must be set AFTER
+    // set_params_fprop (which value-initializes params).
+    if (attn_sink_.has_value()) {
+        auto &attn_sink = attn_sink_.value();
+        TORCH_CHECK(attn_sink.dtype() == at::kFloat, "attn_sink must be float32");
+        TORCH_CHECK(attn_sink.is_contiguous(), "attn_sink must be contiguous");
+        TORCH_CHECK(attn_sink.numel() == num_heads,
+                    "attn_sink numel must equal num_heads (Q heads)");
+        params.attn_sink_ptr = attn_sink.data_ptr<float>();
+        params.has_sink = true;
+    } else {
+        params.attn_sink_ptr = nullptr;
+        params.has_sink = false;
+    }
+    // Sparse gather mask: optional int8 bool [B, seqlen_k] (1 = valid, 0 = ignore).
+    // Passed through to the d=512 single-softmax path to mark invalid (-1) gather
+    // positions as -inf before softmax.
+    if (topk_mask_.has_value()) {
+        auto &topk_mask = topk_mask_.value();
+        TORCH_CHECK(topk_mask.dtype() == at::kChar, "topk_mask must be int8");
+        TORCH_CHECK(topk_mask.is_contiguous(), "topk_mask must be contiguous");
+        TORCH_CHECK(topk_mask.dim() == 2, "topk_mask must be 2D [B, seqlen_k]");
+        TORCH_CHECK(topk_mask.size(0) == batch_size && topk_mask.size(1) == seqlen_k,
+                    "topk_mask shape must be [B, seqlen_k]");
+        CHECK_DEVICE(topk_mask);
+        params.topk_mask_ptr = topk_mask.data_ptr<int8_t>();
+        params.topk_mask_row_stride = topk_mask.stride(0);
+    } else {
+        params.topk_mask_ptr = nullptr;
+        params.topk_mask_row_stride = 0;
+    }
     // TODO: 132 sm count?
     auto tile_count_semaphore = is_causal ? torch::full({1}, 132, opts.dtype(torch::kInt32)) : torch::empty({1}, opts.dtype(torch::kInt32));
     params.tile_count_semaphore = tile_count_semaphore.data_ptr<int>();
@@ -365,7 +403,10 @@ mha_fwd_fixed_mean(at::Tensor &q,
                    const at::Tensor &q_mean,
                    const at::Tensor &k_mean,
                    bool is_causal,
-                   bool is_bf16
+                   bool is_bf16,
+                   c10::optional<at::Tensor> attn_sink = c10::nullopt,
+                   double softmax_scale_override = -1.0,
+                   c10::optional<at::Tensor> topk_mask = c10::nullopt
                   ) {
     // Validate inputs.
     CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
@@ -399,7 +440,27 @@ mha_fwd_fixed_mean(at::Tensor &q,
                 "q_mean shape must be [H_q,D]");
     TORCH_CHECK(k_mean.size(0) == H_kv && k_mean.size(1) == D,
                 "k_mean shape must be [H_kv,D]");
-    TORCH_CHECK(D == 64 || D == 128, "Only head_dim 64/128 supported");
+    TORCH_CHECK(D == 64 || D == 128 || D == 512, "Only head_dim 64/128/512 supported");
+
+    // Validate optional attention sink: per-Q-head float32 [H_q], scaled-score
+    // (natural-e) domain. nullptr/None disables.
+    if (attn_sink.has_value()) {
+        auto &sink = attn_sink.value();
+        TORCH_CHECK(sink.dtype() == at::kFloat, "attn_sink must be float32");
+        TORCH_CHECK(sink.is_contiguous(), "attn_sink must be contiguous");
+        TORCH_CHECK(sink.numel() == H, "attn_sink numel must equal H_q");
+        CHECK_DEVICE(sink);
+    }
+    // Validate optional sparse gather mask: int8 bool [B, Lk] (1=valid, 0=ignore).
+    if (topk_mask.has_value()) {
+        auto &mask = topk_mask.value();
+        TORCH_CHECK(mask.dtype() == at::kChar, "topk_mask must be int8");
+        TORCH_CHECK(mask.is_contiguous(), "topk_mask must be contiguous");
+        TORCH_CHECK(mask.dim() == 2, "topk_mask must be 2D [B, seqlen_k]");
+        TORCH_CHECK(mask.size(0) == B && mask.size(1) == Lk,
+                    "topk_mask shape must be [B, seqlen_k]");
+        CHECK_DEVICE(mask);
+    }
 
     auto opts = q.options();
 
@@ -431,8 +492,11 @@ mha_fwd_fixed_mean(at::Tensor &q,
                                 .unsqueeze(0).expand({B, H_kv, group_size, D});
     auto k_padded_f = k_padded.to(at::kFloat).transpose(-2, -1);   // [B,H_kv,D,Nk]
     auto ds_grouped = at::matmul(q_mean_f, k_padded_f);            // [B,H_kv,group,Nk]
-    auto delta_s = ds_grouped.reshape({B, H, 1, Nk})
-                              .expand({B, H, 128, Nk}).contiguous();
+    // delta_s: [B, H, 1, Nk] — kept as a single row per head.
+    // The kernel's SmemLayoutAtomDS has Stride<_0, _1> (M-mode broadcast),
+    // and gDS always indexes M-tile 0 when !BlockMean, so no physical
+    // multi-row buffer is needed. This avoids the 128× blowup (5.37GB→42MB).
+    auto delta_s = ds_grouped.reshape({B, H, 1, Nk}).contiguous();
 
     // Allocate FP4 packed buffers and per-16-element scale factors.
     at::Tensor q_fp4 = torch::empty({B, H, Nq, D / 2}, opts.dtype(at::ScalarType::Byte));
@@ -463,7 +527,13 @@ mha_fwd_fixed_mean(at::Tensor &q,
     auto k_sf_r = k_sf_r_raw.view({B, H_kv, Nk, d_sf_groups_padded});
     auto v_sf_r = v_sf_r_raw.view({B, H_kv, d_sf_rows_padded, Nk / 16});
 
-    const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(D));
+    // softmax_scale: default 1/sqrt(D) (faithful for a true D-dim head). For
+    // the D=512 split path the caller passes softmax_scale_override = 512^-0.5
+    // so each 128-dim sub-head's scores are scaled as if they were a full
+    // 512-dim head (the 4×128 independent-softmax approximation).
+    const float softmax_scale = (softmax_scale_override > 0.0)
+        ? static_cast<float>(softmax_scale_override)
+        : 1.0f / std::sqrt(static_cast<float>(D));
 
     c10::optional<at::Tensor> out_opt = c10::nullopt;
     auto outputs = mha_fwd(q_fp4, k_fp4, v_fp4,
@@ -474,14 +544,55 @@ mha_fwd_fixed_mean(at::Tensor &q,
                            softmax_scale,
                            is_causal,
                            /*per_block_mean=*/false,
-                           is_bf16);
+                           is_bf16,
+                           attn_sink,
+                           topk_mask);
     at::Tensor out = outputs[0];
     out = out.narrow(2, 0, Lq).contiguous();
     return {out, outputs[1]};
+}
+
+// Per-query top-k gather of MLA KV into a compact [B*S, Hkv, T, D] workspace.
+// Used by sageattn3_blackwell_fixed_mean_d512_csa to avoid the Python
+// torch.gather(expand...) temporaries that fragmented the allocator under
+// long prefill. Writes the preallocated k_out/v_out in place (MLA v==k).
+std::vector<at::Tensor> gather_kv(const at::Tensor &kv,     // [B, Hkv, N, D]
+                                  const at::Tensor &topk,   // [B, S, T] int32
+                                  at::Tensor &k_out,        // [B*S, Hkv, T, D]
+                                  at::Tensor &v_out) {      // [B*S, Hkv, T, D]
+    CHECK_DEVICE(kv); CHECK_DEVICE(topk); CHECK_DEVICE(k_out); CHECK_DEVICE(v_out);
+    TORCH_CHECK(kv.dim() == 4, "kv must be 4D [B, Hkv, N, D]");
+    TORCH_CHECK(topk.dim() == 3, "topk must be 3D [B, S, T]");
+    TORCH_CHECK(topk.scalar_type() == at::kInt, "topk must be int32");
+    TORCH_CHECK(k_out.dim() == 4 && v_out.dim() == 4, "k_out/v_out must be 4D");
+    TORCH_CHECK(kv.is_contiguous() && k_out.is_contiguous() && v_out.is_contiguous(),
+                "kv/k_out/v_out must be contiguous");
+    TORCH_CHECK(kv.scalar_type() == k_out.scalar_type()
+                && kv.scalar_type() == v_out.scalar_type(),
+                "kv/k_out/v_out dtype mismatch");
+
+    int B = kv.size(0), Hkv = kv.size(1), N = kv.size(2), D = kv.size(3);
+    int S = topk.size(1), T = topk.size(2);
+    TORCH_CHECK(topk.size(0) == B, "topk batch mismatch");
+    CHECK_SHAPE(k_out, (int64_t)B * S, Hkv, T, D);
+    TORCH_CHECK(v_out.sizes() == k_out.sizes(), "v_out shape mismatch");
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    long nblocks = (long)B * S * T;
+    int threads = 128;
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16,
+        kv.scalar_type(), "gather_kv", [&] {
+            gather_kv_kernel<scalar_t><<<nblocks, threads, 0, stream>>>(
+                kv.data_ptr<scalar_t>(), topk.data_ptr<int>(),
+                k_out.data_ptr<scalar_t>(), v_out.data_ptr<scalar_t>(),
+                B, S, T, N, Hkv, D);
+        });
+    return {k_out, v_out};
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "FlashAttention";
     m.def("fwd", &mha_fwd, "Forward pass");
     m.def("fwd_fixed_mean", &mha_fwd_fixed_mean, "Fixed-mean forward pass for B200/SM100");
+    m.def("gather_kv", &gather_kv, "Per-query topk gather of MLA KV into compact workspace");
 }

@@ -54,6 +54,11 @@ struct CollectiveEpilogueFwdSm100 {
     static constexpr int kBlockM = Ktraits::kBlockM;
     static constexpr int kBlockN = Ktraits::kBlockN;
     static constexpr int kHeadDim = Ktraits::kHeadDim;
+    // PV output is chunked for d=512 (kPVChunkN=128, kNumPVChunks=4); for d<=256
+    // kPVChunkN==kHeadDim so the O tile is the full head_dim. The epilogue
+    // loads/stores one kPVChunkN-wide O chunk at a time (d=512: 4 chunks).
+    static constexpr int kPVChunkN = Ktraits::kPVChunkN;
+    static constexpr int kNumPVChunks = Ktraits::kNumPVChunks;
     using TileShape_MNK = Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
     static constexpr int kNWarps = Ktraits::kNWarps;
     static constexpr int kNThreads = kNWarps * cutlass::NumThreadsPerWarp;
@@ -81,11 +86,13 @@ struct CollectiveEpilogueFwdSm100 {
     using StrideO = cute::Stride<int64_t, _1, int64_t, int64_t>;
 
     // Borrowed from: SM120 epilogue_tma_ws.h:65-70 (TMA_O construction).
+    // O tile = (kBlockM, kPVChunkN): one head_dim chunk. For d<=256
+    // kPVChunkN==kHeadDim so this is the original full-head_dim O tile.
     using TMA_O = decltype(make_tma_copy(
         GmemTiledCopyOTMA{},
         make_tensor(make_gmem_ptr(static_cast<Element*>(nullptr)), repeat_like(StrideO{}, int32_t(0)), StrideO{}),
         SmemLayoutO{},
-        select<0, 2>(TileShape_MNK{}),
+        make_shape(Int<kBlockM>{}, Int<kPVChunkN>{}),
         _1{}));
 
     // ------------------------------------------------------------------
@@ -117,7 +124,7 @@ struct CollectiveEpilogueFwdSm100 {
         Tensor mO = make_tensor(make_gmem_ptr(args.ptr_O), args.shape_O, args.stride_O);
         TMA_O tma_store_O = make_tma_copy(
             GmemTiledCopyOTMA{}, mO, SmemLayoutO{},
-            select<0, 2>(TileShape_MNK{}), _1{});
+            make_shape(Int<kBlockM>{}, Int<kPVChunkN>{}), _1{});
         return {args.ptr_O, args.shape_O, args.stride_O, args.ptr_LSE, args.stride_LSE, tma_store_O};
     }
 
@@ -162,7 +169,10 @@ struct CollectiveEpilogueFwdSm100 {
         // LoadSFromTmemSm100, but for the PV accumulator).
         using TMEM_LOAD_O = SM100_TMEM_LOAD_32dp32b32x;  // 4x32 threads, 128 cols of 32b
 
-        Tensor tOtO = partition_fragment_C(tiled_mma_pv, select<0, 2>(TileShape_MNK{}));
+        // O chunk accumulator: (kBlockM, kPVChunkN) at tmem_O_base. For d=512
+        // this is ONE head_dim chunk (kPVChunkN=128); for d<=256 it is the full
+        // head_dim (kPVChunkN==kHeadDim), byte-identical to the original.
+        Tensor tOtO = partition_fragment_C(tiled_mma_pv, make_shape(Int<kBlockM>{}, Int<kPVChunkN>{}));
         tOtO.data() = tmem_O_base;
 
         auto tiled_tmem_load = make_tmem_copy(TMEM_LOAD_O{}, tOtO);
@@ -173,7 +183,7 @@ struct CollectiveEpilogueFwdSm100 {
         // rank-3 accumulator layout), then through the TMEM load atom.
         // Borrowed from: LoadSFromTmemSm100 in tmem_utils_sm100.h, which
         // takes tScS = tiled_mma.get_slice(tid).partition_C(cS) as input.
-        Tensor cO = make_identity_tensor(select<0, 2>(TileShape_MNK{}));
+        Tensor cO = make_identity_tensor(make_shape(Int<kBlockM>{}, Int<kPVChunkN>{}));
         Tensor tOcO = tiled_mma_pv.get_slice(local_tid).partition_C(cO);
         Tensor tTMEM_LOADcO = thr_tmem_load.partition_D(tOcO);
         Tensor tTMEM_LOADrO = make_tensor<ElementAccum>(shape(tTMEM_LOADcO));
@@ -208,7 +218,7 @@ struct CollectiveEpilogueFwdSm100 {
         for (int i = 0; i < size(tTMEM_LOADrO); ++i) {
             int row = int(get<0>(tTMEM_LOADcO(i)));
             int col = int(get<1>(tTMEM_LOADcO(i)));
-            if (row < kBlockM && col < kHeadDim) {
+            if (row < kBlockM && col < kPVChunkN) {
                 sO(row, col) = Element(tTMEM_LOADrO(i));
             }
         }
@@ -226,12 +236,16 @@ struct CollectiveEpilogueFwdSm100 {
         Params const& epilogue_params,
         WorkTileInfo work_tile_info,
         SchedulerParams const& scheduler_params,
-        int thread_idx
+        int thread_idx,
+        int d_chunk = 0
     ) {
         auto [m_block, bidh, bidb] = work_tile_info.get_block_coord(scheduler_params);
         Tensor sO = cute::as_position_independent_swizzle_tensor(make_tensor(make_smem_ptr(shared_storage.smem_o.begin()), SmemLayoutO{}));
         Tensor mO = epilogue_params.tma_store_O.get_tma_tensor(epilogue_params.shape_O);
-        Tensor gO = local_tile(mO(_, _, bidh, bidb), select<0, 2>(TileShape_MNK{}), make_coord(m_block, _0{}));
+        // gO tile = (kBlockM, kPVChunkN) at head_dim chunk d_chunk. For d<=256
+        // kPVChunkN==kHeadDim (1 chunk), d_chunk==0 → original full-head_dim tile.
+        Tensor gO = local_tile(mO(_, _, bidh, bidb),
+            make_shape(Int<kBlockM>{}, Int<kPVChunkN>{}), make_coord(m_block, d_chunk));
         auto block_tma_O = epilogue_params.tma_store_O.get_slice(_0{});
         Tensor tOgO = block_tma_O.partition_D(gO);
         Tensor tOsO = block_tma_O.partition_S(sO);

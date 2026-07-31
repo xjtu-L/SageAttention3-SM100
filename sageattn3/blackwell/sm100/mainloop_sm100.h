@@ -63,6 +63,7 @@
 #include "../named_barrier.h"
 #include "../softmax_fused.h"
 #include "tmem_utils_sm100.h"
+#include "epilogue_sm100.h"
 
 namespace flash {
 
@@ -345,6 +346,17 @@ struct CollectiveMainloopFwdSm100 {
         StrideQKV const stride_ds;
         float const softmax_scale_log2;
         int h_h_k_ratio;  // GQA: Q heads per KV head (1 for MHA)
+        // Attention sink: per-Q-head scalar [H_q] (float), in scaled-score
+        // (natural-e) domain. Folded into the softmax denominator at the
+        // epilogue call site as a virtual sink key (score=attn_sink, V=0).
+        // nullptr / has_sink=false disables.
+        float const* ptr_attn_sink{nullptr};
+        bool has_sink{false};
+        // Sparse gather mask: optional int8 bool [B, seqlen_k] (1 = valid,
+        // 0 = ignore). When non-null, the d=512 Phase A path forces score=-inf
+        // for invalid positions to handle topk_idxs padding (-1) in CSA.
+        int8_t const* ptr_topk_mask{nullptr};
+        int64_t topk_mask_row_stride{0};
     };
 
     // Device-side kernel params — borrowed from SM120 mainloop_tma_ws.h
@@ -369,6 +381,14 @@ struct CollectiveMainloopFwdSm100 {
         // index bidh_kv = bidh / h_h_k_ratio for K/V/SF_K/SF_Vt indexing.
         // delta_s stays indexed by bidh (organized per Q head).
         int h_h_k_ratio;
+        // Attention sink (see Arguments). Read by the kernel epilogue call
+        // site (kernel_sm100.h) to correct the softmax denominator.
+        float const* ptr_attn_sink = nullptr;
+        bool has_sink = false;
+        // Sparse gather mask (see Arguments). Read by d=512 Phase A to mask
+        // invalid gathered positions to -inf.
+        int8_t const* ptr_topk_mask = nullptr;
+        int64_t topk_mask_row_stride = 0;
         // DUCC debug trace: GMEM scratch for per-warp progress markers (hang
         // diagnosis). nullptr disables. Written under blockIdx==(0,0,0) only.
         int * dbg_ptr = nullptr;
@@ -449,7 +469,11 @@ struct CollectiveMainloopFwdSm100 {
                 tma_load_Vt, tma_load_sfvt,
                 tma_load_ds,
                 args.softmax_scale_log2,
-                args.h_h_k_ratio};
+                args.h_h_k_ratio,
+                args.ptr_attn_sink,
+                args.has_sink,
+                args.ptr_topk_mask,
+                args.topk_mask_row_stride};
     }
 
     CUTLASS_DEVICE
@@ -636,7 +660,8 @@ struct CollectiveMainloopFwdSm100 {
 
         Tensor gQ = local_tile(mQ(_, _, bidh, bidb), select<0, 2>(TileShape_MNK{}), make_coord(m_block, _0{}));
         Tensor gK = local_tile(mK(_, _, bidh_kv, bidb), select<1, 2>(TileShape_MNK{}), make_coord(_, _0{}));
-        Tensor gVt = local_tile(mVt(_, _, bidh_kv, bidb), make_shape(shape<2>(TileShape_MNK{}), shape<1>(TileShape_MNK{})), make_coord(_0{}, _));
+        Tensor gVt = local_tile(mVt(_, _, bidh_kv, bidb),
+            make_shape(Int<Ktraits::kPVChunkN>{}, Int<kBlockN>{}), make_coord(_0{}, _));
         Tensor gDS = [&] {
             if constexpr (BlockMean) {
                 return local_tile(mDS(_, _, bidh, bidb), select<0, 1>(TileShape_MNK{}), make_coord(m_block, _));
@@ -721,6 +746,69 @@ struct CollectiveMainloopFwdSm100 {
             }
         };
         tprod(0, 1);  // entered load()
+
+        // d=512 single-softmax producer: decoupled Phase A (Q + K/SFK/DS loads)
+        // then Phase B (V/SFV loads per d_chunk × n_step). V SMEM holds only
+        // kPVChunkN=128 head_dim cols, so gmem V (head_dim=512) is tiled into
+        // kNumPVChunks=4 chunks. The consumer (mma() Phase A/B) drains K then
+        // V in the same order via pipeline_k / pipeline_v. d=128 takes the
+        // original interleaved K+V path below.
+        if constexpr (kHeadDim == 512) {
+            if (lane_predicate) {
+                // Phase A: Q + SFQ (once).
+                pipeline_q.producer_acquire(smem_pipe_write_q);
+                copy(mainloop_params.tma_load_Q.with(*pipeline_q.producer_get_barrier(smem_pipe_write_q), 0),
+                    tQgQ, tQsQ(_, smem_pipe_write_q.index()));
+                copy(mainloop_params.tma_load_SFQ.with(*pipeline_q.producer_get_barrier(smem_pipe_write_q), 0),
+                    tQgSFQ, tQsSFQ);
+                ++smem_pipe_write_q;
+                // Phase A: K + SFK + DS per n_step (high→low n_block, matching
+                // the consumer's n_block = n_block_count-1-n_step iteration).
+                #pragma unroll 1
+                for (int n_step = 0; n_step < n_block_max; ++n_step) {
+                    int nb = n_block_max - 1 - n_step;
+                    pipeline_k.producer_acquire(smem_pipe_write_k);
+                    copy(mainloop_params.tma_load_K.with(*pipeline_k.producer_get_barrier(smem_pipe_write_k), 0),
+                        tKgK(_, nb), tKsK(_, smem_pipe_write_k.index()));
+                    copy(mainloop_params.tma_load_SFK.with(*pipeline_k.producer_get_barrier(smem_pipe_write_k), 0),
+                        tKgSFK(_, nb), tKsSFK(_, smem_pipe_write_k.index()));
+                    copy(mainloop_params.tma_load_DS.with(*pipeline_k.producer_get_barrier(smem_pipe_write_k), 0),
+                        tDSgDS(_, nb), tDSsDS(_, smem_pipe_write_k.index()));
+                    ++smem_pipe_write_k;
+                }
+                // Phase B: V + SFV per d_chunk × n_step. The V gmem tile
+                // origin shifts by d_chunk*kPVChunkN in head_dim; SFV's N
+                // (head_dim) mode shifts by d_chunk*CTA_N_SF_PV.
+                #pragma unroll 1
+                for (int d_chunk = 0; d_chunk < Ktraits::kNumPVChunks; ++d_chunk) {
+                    Tensor gVt_c = local_tile(mVt(_, _, bidh_kv, bidb),
+                        make_shape(Int<Ktraits::kPVChunkN>{}, Int<kBlockN>{}),
+                        make_coord(d_chunk, _));
+                    Tensor gSFVt_c = local_tile(mSFVt(_, _, bidhb_kv),
+                        select<1, 2>(TileShape_SF_PV{}), make_coord(d_chunk, _));
+                    Tensor tCgVt_c  = cta_mma_pv.partition_B(gVt_c);
+                    Tensor tCgSFVt_c = cta_mma_sf_pv.partition_B(gSFVt_c);
+                    auto [tVgVt_c,  tVsVt_c]  = tma_partition(mainloop_params.tma_load_Vt,
+                        group_modes<0, 3>(sVt),  group_modes<0, 3>(tCgVt_c));
+                    auto [tVgSFVt_c, tVsSFVt_c] = tma_partition(mainloop_params.tma_load_SFVt,
+                        group_modes<0, 3>(sSFVt), group_modes<0, 3>(tCgSFVt_c));
+                    #pragma unroll 1
+                    for (int n_step = 0; n_step < n_block_max; ++n_step) {
+                        int nb = n_block_max - 1 - n_step;
+                        pipeline_v.producer_acquire(smem_pipe_write_v);
+                        copy(mainloop_params.tma_load_Vt.with(*pipeline_v.producer_get_barrier(smem_pipe_write_v), 0),
+                            tVgVt_c(_, nb), tVsVt_c(_, smem_pipe_write_v.index()));
+                        copy(mainloop_params.tma_load_SFVt.with(*pipeline_v.producer_get_barrier(smem_pipe_write_v), 0),
+                            tVgSFVt_c(_, nb), tVsSFVt_c(_, smem_pipe_write_v.index()));
+                        ++smem_pipe_write_v;
+                    }
+                }
+            }
+            tprod(4, 1);  // producer finished all loads (Phase A + B)
+            ++work_idx;
+            return;
+        }
+
         if (lane_predicate) {
             // Load Q + SFQ (once per m_block)
             // SFQ: no PIPE stage (loaded once), no n_block indexing — just copy whole.
@@ -829,7 +917,7 @@ struct CollectiveMainloopFwdSm100 {
     //   * K/V SMEM reuse      : pipeline_k/v.consumer_release (umma_arrive on
     //     the TMA empty_barrier — signals UMMA is done consuming SMEM)
     // ==================================================================
-    template <typename SharedStorage, typename SoftmaxFused>
+    template <typename SharedStorage, typename SoftmaxFused, typename EpilogueBarrier>
     CUTLASS_DEVICE void
     mma(Params const& mainloop_params,
         MainloopPipelineQ pipeline_q,
@@ -850,6 +938,9 @@ struct CollectiveMainloopFwdSm100 {
         int thread_idx,
         int work_idx,
         int m_block,
+        int bidh,
+        int bidb,
+        EpilogueBarrier& barrier_o,
         SharedStorage& shared_storage
         ) {
         // DUCC-FIX: this kernel's consumer WG lives at global threadIdx.x
@@ -878,10 +969,13 @@ struct CollectiveMainloopFwdSm100 {
         // Borrowed from: example 77 mma() TMEM partitioning pattern
         //   (sm100_fmha_fwd_mainloop_tma_warpspecialized.hpp:293-312).
         // S = QK accumulator: (128, kBlockN) float in TMEM at S_BASE.
-        // O = PV accumulator: (128, kHeadDim) float in TMEM at O_BASE.
-        // --------------------------------------------------------------
+        // O = PV accumulator: (128, kPVChunkN) float in TMEM at O_BASE.
+        // For d=128 kPVChunkN==kHeadDim==128, so this is byte-identical to the
+        // original select<0,2>(TileShape_MNK{})=(kBlockM,kHeadDim). For d=512
+        // the PV accumulator is a single head_dim-chunk (kPVChunkN=128), NOT
+        // the full kHeadDim=512 — the chunked O must fit TMEM alongside S+SF.
         Tensor tStS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
-        Tensor tOtO = partition_fragment_C(tiled_mma_pv, select<0, 2>(TileShape_MNK{}));
+        Tensor tOtO = partition_fragment_C(tiled_mma_pv, make_shape(Int<kBlockM>{}, Int<Ktraits::kPVChunkN>{}));
         tStS.data() = tmem_base_ptr + uint32_t(Ktraits::S_BASE);
         tOtO.data() = tmem_base_ptr + uint32_t(Ktraits::O_BASE);
 
@@ -998,6 +1092,25 @@ struct CollectiveMainloopFwdSm100 {
         int const unpadded_seqlen_k = get<0>(mainloop_params.unpadded_shape_K);
         int n_block = n_block_count - 1;
 
+        // Optional sparse gather mask for d=512 Phase A. Loaded once per CTA
+        // into a small SMEM buffer (1 byte per KV position). Invalid positions
+        // (mask==0) are forced to -inf in Step 6; a null pointer disables.
+        uint8_t const* smem_topk_mask = nullptr;
+        if constexpr (kHeadDim == 512) {
+            if (mainloop_params.ptr_topk_mask != nullptr) {
+                smem_topk_mask = shared_storage.smem_topk_mask.begin();
+                const int mask_len = seqlen_k;
+                uint8_t* smem_mask_write = shared_storage.smem_topk_mask.begin();
+                const int8_t* gmem_mask_row =
+                    mainloop_params.ptr_topk_mask + bidb * mainloop_params.topk_mask_row_stride;
+                #pragma unroll 1
+                for (int i = local_tid; i < mask_len; i += cutlass::NumThreadsPerWarpGroup) {
+                    smem_mask_write[i] = static_cast<uint8_t>(gmem_mask_row[i]);
+                }
+                cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup, 15);
+            }
+        }
+
         // --------------------------------------------------------------
         // MMA-warp gating (CRITICAL for liveness).
         //
@@ -1035,6 +1148,348 @@ struct CollectiveMainloopFwdSm100 {
                 mainloop_params.dbg_ptr[48 + step] = 1;
             }
         };
+
+        // --------------------------------------------------------------
+        // d=512 single-softmax path: PV head_dim-chunk P-buffer decoupling.
+        //
+        // The 4×128 independent-softmax approximation (cos ~0.65 on randn) is
+        // replaced by a K-tiling single softmax: the QK k_block loop above
+        // already accumulates the full 512 head_dim into one S tile before
+        // softmax (size<2>(tCrQ)=kHeadDim/64=8). The hard wall is PV/O: a
+        // full-512 O accumulator cannot coexist with S+SF in the 512-col TMEM
+        // budget (and the MXF4_SS atom caps PV-N at 256). So PV is split into
+        // kNumPVChunks=4 passes over a 128-col O_chunk.
+        //
+        // Because 4 O_chunks cannot be resident in TMEM at once, the mainloop
+        // is DECOUPLED into two phases sharing a P-buffer in SMEM:
+        //   Phase A (here, B2): for each N-tile, QK + online softmax + FP4
+        //     P-quant, writing P (e2m1) and P's SF (ue4m3) into the per-tile
+        //     P-buffer slots (smem_pbuf[n_step] / smem_sfpbuf[n_step]) and the
+        //     per-tile O-rescale factor into a register-local scalebuf[n_step].
+        //     No PV, no V load/consume. row_max/row_sum are finalized here.
+        //   Phase B (B3): outer d_chunk loop × inner N-tile loop, replaying the
+        //     P-buffer through PV UMMA into O_chunk + CorrectionRescale, then
+        //     chunk-store via the epilogue (B4).
+        // d=128 takes the original single-N-tile-interleaved path below.
+        //
+        // B2 only implements Phase A. The d=512 branch is not instantiated
+        // until B5 (launch.h), so this is compile-checked + hand-reviewed now;
+        // it returns without computing O (Phase B replaces the return in B3).
+        // --------------------------------------------------------------
+        if constexpr (kHeadDim == 512) {
+            float scalebuf[Ktraits::kMaxNTiles] = {};
+
+            // Step 1: Q-wait + SFQ UTCCP to TMEM (once per m_block).
+            consumer_wait(pipeline_q, smem_pipe_read_q);
+            if (is_mma_warp) {
+                if (cute::elect_one_sync()) {
+                    cute::copy(tiled_copy_s2t_SFQ, thr_tCsSFQ_s2t, thr_tCtSFQ_s2t);
+                }
+                cutlass::arch::fence_view_async_tmem_store();
+                pipeline_q.consumer_release(smem_pipe_read_q);
+            }
+            ++smem_pipe_read_q;
+
+            bool is_first_tile = true;
+            #pragma unroll 1
+            for (int n_step = 0; n_step < n_block_count; ++n_step, --n_block) {
+                // Step 2: K-wait + SFK UTCCP (MMA warp).
+                consumer_wait(pipeline_k, smem_pipe_read_k);
+                int read_stage_k = smem_pipe_read_k.index();
+                if (is_mma_warp) {
+                    if (cute::elect_one_sync()) {
+                        cute::copy(tiled_copy_s2t_SFK,
+                             thr_tCsSFK_s2t(_,_,_,_,read_stage_k),
+                             thr_tCtSFK_s2t);
+                    }
+                    cutlass::arch::fence_view_async_tmem_store();
+
+                    // Step 3: QK UMMA — full 512-dim accumulate into S (8 k_blocks).
+                    tiled_mma_qk.accumulate_ = UMMA::ScaleOut::Zero;
+                    pipeline_s.producer_acquire(pipe_s_producer_state);
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int k_block = 0; k_block < size<2>(tCrQ); ++k_block) {
+                        auto mma_with = tiled_mma_qk.with(tiled_mma_qk.accumulate_,
+                                                          tCtSFA_QK(_,_,k_block),
+                                                          tCtSFB_QK(_,_,k_block));
+                        cute::gemm(mma_with,
+                                   tCrQ(_,_,k_block,0),
+                                   tCrK(_,_,k_block,read_stage_k),
+                                   tStS);
+                        tiled_mma_qk.accumulate_ = UMMA::ScaleOut::One;
+                    }
+                    pipeline_s.producer_commit(pipe_s_producer_state);
+                    ++pipe_s_producer_state;
+                    pipeline_k.consumer_release(smem_pipe_read_k);
+                }
+                ++smem_pipe_read_k;
+
+                // Step 4: S load TMEM → registers (all 4 consumer warps).
+                pipeline_s.consumer_wait(pipe_s_consumer_state);
+                auto [tTMEM_LOADrS, tTMEM_LOADcS] =
+                    LoadSFromTmemSm100<TiledMmaQK, TileShape_MNK, ElementAccum>::
+                        load(tStS, tScS, uint32_t(Ktraits::S_BASE), local_tid);
+
+                // Step 5: delta_s add (one vector per N-tile, broadcast over rows).
+                {
+                    auto sDS_stage = sDS(_, _, read_stage_k);
+                    #pragma unroll
+                    for (int i = 0; i < size(tTMEM_LOADrS); ++i) {
+                        int col = int(get<1>(tTMEM_LOADcS(i)));
+                        tTMEM_LOADrS(i) += sDS_stage(make_coord(_0{}, col));
+                    }
+                }
+
+                // Step 6: causal / varlen masking on tTMEM_LOADrS.
+                if constexpr (Is_causal) {
+                    auto col_limit_causal = [&](int row) {
+                        return row + 1 + seqlen_k - n_block * kBlockN - seqlen_q
+                               + m_block * kBlockM;
+                    };
+                    #pragma unroll
+                    for (int i = 0; i < size(tTMEM_LOADrS); ++i) {
+                        if (int(get<1>(tTMEM_LOADcS(i))) >=
+                            std::min(seqlen_k - n_block * kBlockN,
+                                     col_limit_causal(int(get<0>(tTMEM_LOADcS(i)))))) {
+                            tTMEM_LOADrS(i) = -INFINITY;
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < size(tTMEM_LOADrS); ++i) {
+                        if (int(get<1>(tTMEM_LOADcS(i))) >=
+                            int(unpadded_seqlen_k - n_block * kBlockN)) {
+                            tTMEM_LOADrS(i) = -INFINITY;
+                        }
+                    }
+                }
+                // Sparse gather mask (Phase 1b): force invalid positions to -inf.
+                // Only enabled for d=512 Phase A with a non-null topk_mask_ptr.
+                if (smem_topk_mask != nullptr) {
+                    #pragma unroll
+                    for (int i = 0; i < size(tTMEM_LOADrS); ++i) {
+                        int col = int(get<1>(tTMEM_LOADcS(i)));
+                        int pos = n_block * kBlockN + col;
+                        if (pos < seqlen_k && smem_topk_mask[pos] == 0) {
+                            tTMEM_LOADrS(i) = -INFINITY;
+                        }
+                    }
+                }
+
+                // Step 7: online softmax + FP4 P-quant → P-buffer[n_step].
+                // Numerics are identical to the d=128 Step 7; only the P/SFP
+                // store target changes: per-tile P-buffer slot instead of the
+                // single smem_p/smem_SFP. Each slot has the SAME layout as
+                // SmemLayoutP / SmemLayoutSFP, so Phase B's make_fragment_A
+                // over a slot reads P with the swizzle the PV MMA expects.
+                {
+                    constexpr int kNSF = kBlockN / 16;
+                    const float scale_log2 = mainloop_params.softmax_scale_log2;
+                    const float old_row_max = softmax_fused.row_max(0);
+                    const int nS = size(tTMEM_LOADrS);
+
+                    float grp[kNSF];
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int g = 0; g < kNSF; ++g) grp[g] = -INFINITY;
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int i = 0; i < nS; ++i) {
+                        int col = int(get<1>(tTMEM_LOADcS(i)));
+                        grp[col >> 4] = fmaxf(grp[col >> 4], tTMEM_LOADrS(i));
+                    }
+                    float row_max = old_row_max;
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int g = 0; g < kNSF; ++g) row_max = fmaxf(row_max, grp[g]);
+                    float row_max_safe = (row_max == -INFINITY) ? 0.f : row_max;
+
+                    float scores_scale = is_first_tile ? 1.f
+                        : flash::ptx_exp2((old_row_max - row_max_safe) * scale_log2);
+                    scalebuf[n_step] = scores_scale;
+
+                    const float max_scaled =
+                        row_max_safe * scale_log2 + softmax_fused.fp8_scalexfp4_scale_log2;
+                    float row_sum = (is_first_tile ? 0.f : softmax_fused.row_sum(0)) * scores_scale;
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int i = 0; i < nS; ++i) {
+                        float e = flash::ptx_exp2(tTMEM_LOADrS(i) * scale_log2 - max_scaled);
+                        tTMEM_LOADrS(i) = e;
+                        row_sum += e;
+                    }
+                    softmax_fused.row_max(0) = row_max;
+                    softmax_fused.row_sum(0) = row_sum;
+
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int g = 0; g < kNSF; ++g)
+                        grp[g] = flash::ptx_exp2(grp[g] * scale_log2 - max_scaled
+                                                 + softmax_fused.fp4_scale_log2);
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int i = 0; i < nS; ++i) {
+                        int col = int(get<1>(tTMEM_LOADcS(i)));
+                        tTMEM_LOADrS(i) /= grp[col >> 4];
+                    }
+
+                    // Write P (e2m1) + SFP (ue4m3) to this tile's P-buffer slot.
+                    int row = int(get<0>(tTMEM_LOADcS(0)));
+                    auto pLayout2D = tile_to_shape(
+                        SmemLayoutAtomP{},
+                        make_shape(Int<kBlockM>{}, Int<kBlockN>{}), Step<_1, _2>{});
+                    Tensor sP2d = make_tensor(
+                        make_smem_ptr(shared_storage.smem_pbuf.begin()
+                                      + n_step * cute::cosize_v<SmemLayoutP>),
+                        pLayout2D);
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int i = 0; i < nS; ++i) {
+                        int col = int(get<1>(tTMEM_LOADcS(i)));
+                        sP2d(row, col) = cutlass::float_e2m1_t(tTMEM_LOADrS(i));
+                    }
+                    auto tCsSFP_flat = make_tensor(
+                        make_smem_ptr(shared_storage.smem_sfpbuf.begin()
+                                      + n_step * cute::cosize_v<SmemLayoutSFP>),
+                        flatten(filter_zeros(SmemLayoutSFP{})));
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int g = 0; g < kNSF; ++g) {
+                        tCsSFP_flat(g * kBlockM + row) = cutlass::float_ue4m3_t(grp[g]);
+                    }
+                    cutlass::arch::fence_view_async_shared();
+                }
+
+                pipeline_s.consumer_release(pipe_s_consumer_state);
+                ++pipe_s_consumer_state;
+
+                is_first_tile = false;
+            }
+            // Phase A complete: row_max/row_sum finalized, every N-tile's
+            // P/SFP/scale buffered. WG barrier so all 4 consumer warps see the
+            // completed P-buffer writes before Phase B reads them.
+            cutlass::arch::NamedBarrier::sync(
+                cutlass::NumThreadsPerWarpGroup,
+                static_cast<uint32_t>(FP4NamedBarriers::WarpSpecializedConsumer));
+
+            // ----------------------------------------------------------
+            // Phase B: outer d_chunk × inner n_step PV → O_chunk + rescale,
+            // then per-chunk epilogue (TMEM O_chunk → SMEM → gmem via barrier_o
+            // handshake with the producer epilogue warp). P-buffer (Phase A)
+            // supplies P/SFP per n_step; V is loaded per d_chunk × n_step by
+            // the producer (load() Phase B).
+            //
+            // Pipeline balance per tile (kNumPVChunks=4, n_block_count=N):
+            //   acquires   = 4N  (one PV per (d_chunk,n_step))
+            //   commits    = 4N  (full)
+            //   waits      = 4N  (4(N-1) rescale + 4 chunk-end)
+            //   releases   = 4N  (4(N-1) rescale + 4 chunk-end)  ← balanced
+            // ----------------------------------------------------------
+            CollectiveEpilogueFwdSm100<Ktraits> collective_epilogue;
+            auto row_sum_src = [&softmax_fused, &mainloop_params, bidh](int) -> float {
+                float rs = softmax_fused.row_sum(0);
+                if (mainloop_params.has_sink) {
+                    constexpr float kLog2E = 1.4426950408889634f;
+                    float max_scaled = softmax_fused.row_max(0)
+                                     * mainloop_params.softmax_scale_log2
+                                     + softmax_fused.fp8_scalexfp4_scale_log2;
+                    float sink_term = exp2f(mainloop_params.ptr_attn_sink[bidh] * kLog2E
+                                            - max_scaled);
+                    rs += sink_term;
+                }
+                return rs;
+            };
+            constexpr int kPBufTileElems   = cute::cosize_v<SmemLayoutP>;
+            constexpr int kSFPBufTileElems = cute::cosize_v<SmemLayoutSFP>;
+            // O-chunk shape for the rescale helper (matches tOtO / kSizeO).
+            using OChunkShape = decltype(make_shape(Int<kBlockM>{}, Int<Ktraits::kPVChunkN>{}));
+
+            #pragma unroll 1
+            for (int d_chunk = 0; d_chunk < Ktraits::kNumPVChunks; ++d_chunk) {
+                bool is_first_n = true;
+                #pragma unroll 1
+                for (int n_step = 0; n_step < n_block_count; ++n_step) {
+                    // Step 10: V-wait + SFV UTCCP (MMA warp).
+                    consumer_wait(pipeline_v, smem_pipe_read_v);
+                    int read_stage_v = smem_pipe_read_v.index();
+                    if (is_mma_warp) {
+                        if (cute::elect_one_sync()) {
+                            cute::copy(tiled_copy_s2t_SFV,
+                                 thr_tCsSFV_s2t(_,_,_,_,read_stage_v),
+                                 thr_tCtSFV_s2t);
+                        }
+                        cutlass::arch::fence_view_async_tmem_store();
+                    }
+
+                    // Step 8: SFP[n_step] UTCCP → TMEM (PV A-operand SF).
+                    // Rebuild the SMEM source descriptor over the n_step slot
+                    // (same layout as SmemLayoutSFP, just a shifted base ptr).
+                    if (is_mma_warp) {
+                        auto sSFP_n = make_tensor(
+                            make_smem_ptr(shared_storage.smem_sfpbuf.begin()
+                                          + n_step * kSFPBufTileElems),
+                            filter_zeros(SmemLayoutSFP{}));
+                        auto thr_tCtSFPr_raw = thr_copy_s2t_SFP.partition_S(sSFP_n);
+                        auto thr_tCtSFPr = get_utccp_smem_desc_tensor<UtccpOp>(thr_tCtSFPr_raw);
+                        if (cute::elect_one_sync()) {
+                            cute::copy(tiled_copy_s2t_SFP, thr_tCtSFPr, thr_tCtSFP_s2t);
+                        }
+                        cutlass::arch::fence_view_async_tmem_store();
+                    }
+
+                    // Step 9: O_chunk rescale (if not first n) by scalebuf[n_step].
+                    if (!is_first_n) {
+                        pipeline_o.consumer_wait(pipe_o_consumer_state);
+                        float scores_scale = scalebuf[n_step];
+                        bool do_correction = __any_sync(0xFFFFFFFFu, scores_scale != 1.0f);
+                        if (do_correction) {
+                            CorrectionRescaleSm100<TiledMmaPV, OChunkShape, ElementAccum>::
+                                apply(scores_scale, tOtO.data().get());
+                        }
+                        pipeline_o.consumer_release(pipe_o_consumer_state);
+                        ++pipe_o_consumer_state;
+                    }
+
+                    // WG barrier: SFV/SFP UTCCP + rescale visible before PV UMMA.
+                    cutlass::arch::NamedBarrier::sync(
+                        cutlass::NumThreadsPerWarpGroup,
+                        static_cast<uint32_t>(FP4NamedBarriers::WarpSpecializedConsumer));
+
+                    // Step 11: PV UMMA — P[n_step] @ V_chunk → O_chunk (MMA warp).
+                    if (is_mma_warp) {
+                        pipeline_o.producer_acquire(pipe_o_producer_state);
+                        tiled_mma_pv.accumulate_ = is_first_n
+                            ? UMMA::ScaleOut::Zero : UMMA::ScaleOut::One;
+                        auto sP_n = make_tensor(
+                            make_smem_ptr(shared_storage.smem_pbuf.begin()
+                                          + n_step * kPBufTileElems),
+                            SmemLayoutP{});
+                        Tensor tCrP_n = TiledMmaPV::make_fragment_A(sP_n);
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int k_block = 0; k_block < size<2>(tCrP_n); ++k_block) {
+                            cute::gemm(tiled_mma_pv.with(tiled_mma_pv.accumulate_,
+                                                          tCtSFA_PV(_,_,k_block),
+                                                          tCtSFB_PV(_,_,k_block)),
+                                       tCrP_n(_,_,k_block,0),
+                                       tCrV(_,_,k_block,read_stage_v),
+                                       tOtO);
+                            tiled_mma_pv.accumulate_ = UMMA::ScaleOut::One;
+                        }
+                        pipeline_o.producer_commit(pipe_o_producer_state);
+                        ++pipe_o_producer_state;
+                        pipeline_v.consumer_release(smem_pipe_read_v);
+                    }
+                    ++smem_pipe_read_v;
+                    is_first_n = false;
+                }
+
+                // Chunk end: wait last PV complete, then epilogue handshake.
+                pipeline_o.consumer_wait(pipe_o_consumer_state);
+                barrier_o.wait();
+                collective_epilogue.mma_store(shared_storage, tiled_mma_pv,
+                                              tmem_base_ptr + uint32_t(Ktraits::O_BASE),
+                                              row_sum_src, thread_idx);
+                barrier_o.arrive();
+                pipeline_o.consumer_release(pipe_o_consumer_state);
+                ++pipe_o_consumer_state;
+                // Next d_chunk's first PV (accumulate=Zero) overwrites TMEM O,
+                // safe: mma_store already loaded it (fence_view_async_tmem_load
+                // inside mma_store) before this point.
+            }
+            return;
+        }
 
         // --------------------------------------------------------------
         // Step 1: Wait for Q, UTCCP SFQ to TMEM (once per m_block).

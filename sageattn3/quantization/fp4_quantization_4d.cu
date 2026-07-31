@@ -56,6 +56,9 @@
   } else if (head_dim == 128) {                                 \
     constexpr int HEAD_DIM = 128;                               \
     __VA_ARGS__                                                 \
+  } else if (head_dim == 512) {                                 \
+    constexpr int HEAD_DIM = 512;                               \
+    __VA_ARGS__                                                 \
   } else {                                                      \
     std::ostringstream err_msg;                                 \
     err_msg << "Unsupported head dim: " << int(head_dim);       \
@@ -455,6 +458,11 @@ void scaled_fp4_quant(torch::Tensor const& input,
 
   DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FP16(input_dtype, c_type, {
     DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
+      // d=512: HEAD_DIM/CVT=32 threads/token × 128 tokens = 4096 > 1024 limit.
+      // Shrink BLOCK_SIZE to 32 (32×32=1024) for d=512 only. SF layout uses
+      // GLOBAL token_id + col_id_local=threadIdx.x%NUM_THREADS_PER_TOKEN, both
+      // BLOCK_SIZE-invariant, so the producer SF physical layout is unchanged.
+      constexpr int BLOCK_SIZE = (HEAD_DIM == 512) ? 32 : 128;
       dim3 block(BLOCK_SIZE * HEAD_DIM / CVT_FP4_ELTS_PER_THREAD, 1, 1);
       dim3 grid((num_tokens + BLOCK_SIZE - 1) / BLOCK_SIZE, batch_size, num_heads);
 
@@ -533,7 +541,7 @@ void scaled_fp4_quant_permute(torch::Tensor const& input,
 
   DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FP16(input_dtype, c_type, {
     DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
-      constexpr int BLOCK_SIZE = 128;
+      constexpr int BLOCK_SIZE = (HEAD_DIM == 512) ? 32 : 128;
       dim3 block(BLOCK_SIZE * HEAD_DIM / CVT_FP4_ELTS_PER_THREAD, 1, 1);
       dim3 grid((num_tokens + BLOCK_SIZE - 1) / BLOCK_SIZE, batch_size, num_heads);
 
@@ -613,6 +621,12 @@ void scaled_fp4_quant_trans(torch::Tensor const& input,
 
   DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FP16(input_dtype, c_type, {
     DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
+      // d=512: shrink BLOCK_SIZE to 32 (see scaled_fp4_quant note). WARNING:
+      // the V-trans SF write uses NUM_THREADS_PER_SEQ=BLOCK_SIZE/CVT in its
+      // (row,col) decomposition; for d=128 BLOCK_SIZE==HEAD_DIM==128 made this
+      // symmetric. d=512 breaks that symmetry — SF layout correctness is
+      // verified empirically by the Phase 0 three-way cos test (cos~0 ⇒ broke).
+      constexpr int BLOCK_SIZE = (HEAD_DIM == 512) ? 32 : 128;
       dim3 block(BLOCK_SIZE * HEAD_DIM / CVT_FP4_ELTS_PER_THREAD, 1, 1);
       dim3 grid((num_tokens + BLOCK_SIZE - 1) / BLOCK_SIZE, batch_size, num_heads);
 
